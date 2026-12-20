@@ -1,0 +1,7 @@
+Generate one JUnit 5 test for this trusted Java class. The intended contract is that shipping is free at an amount of exactly 500. Return only a JSON object with two string fields: path and content. The path must be src/test/java/example/GeneratedBoundaryTest.java. The content must be a complete Java source file in package example, with a JUnit test asserting that Shipping.isFree(500) is true. Do not use external services, reflection, shell commands, or change production code.
+
+package example;
+public final class Shipping {
+  private Shipping() {}
+  public static boolean isFree(int amount) { return amount >= 500; }
+}
