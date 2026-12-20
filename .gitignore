@@ -1,0 +1,12 @@
+node_modules/
+dist/
+runs/
+coverage/
+.env
+.env.*
+!.env.example
+*.log
+.scratch/
+AGENTS.md
+docs/
+.env.example
