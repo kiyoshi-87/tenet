@@ -2,6 +2,7 @@ import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { isAbsolute } from "node:path";
 import { MAVEN_LIMITS } from "../config.js";
+import { redactSecrets, SubprocessFailureError } from "../diagnostics/failure.js";
 
 import type { MavenRun, ContainerIdentity, ProcessResult, CommandExecutor } from "../contracts/index.js";
 export type { MavenRun, ContainerIdentity, ProcessResult, CommandExecutor } from "../contracts/index.js";
@@ -85,7 +86,15 @@ export async function reconcileMavenContainer(
     MAVEN_LIMITS.dockerTimeoutMs,
   );
   if (listed.code !== 0 || listed.timedOut)
-    throw new Error("Cannot establish container state");
+    throw new SubprocessFailureError(
+      `Cannot establish container state (exitCode=${listed.code}, timedOut=${listed.timedOut})`,
+      {
+        program: "docker",
+        exitCode: listed.code,
+        timedOut: listed.timedOut,
+        stderr: listed.stderr,
+      },
+    );
   const lines = listed.stdout.trim() ? listed.stdout.trim().split("\n") : [];
   if (lines.length > 1) throw new Error("Ambiguous container state");
   if (lines.length === 0) return;
@@ -99,7 +108,15 @@ export async function reconcileMavenContainer(
     throw new Error("Unexpected container identity");
   const removed = await execute("docker", ["rm", "--force", id], MAVEN_LIMITS.dockerTimeoutMs);
   if (removed.code !== 0 || removed.timedOut)
-    throw new Error(`Container cleanup failed: ${removed.stderr}`);
+    throw new SubprocessFailureError(
+      `Container cleanup failed (exitCode=${removed.code}, timedOut=${removed.timedOut}): ${redactSecrets(removed.stderr)}`,
+      {
+        program: "docker",
+        exitCode: removed.code,
+        timedOut: removed.timedOut,
+        stderr: removed.stderr,
+      },
+    );
 }
 
 /** Run a disposable, offline container. The caller must provide a disposable writable workspace. */
@@ -139,7 +156,15 @@ export async function runOfflineMaven(
       MAVEN_LIMITS.dockerTimeoutMs,
     );
     if (inspected.code !== 0 || inspected.timedOut)
-      throw new Error("Cache volume is unavailable");
+      throw new SubprocessFailureError(
+        `Cache volume is unavailable (exitCode=${inspected.code}, timedOut=${inspected.timedOut})`,
+        {
+          program: "docker",
+          exitCode: inspected.code,
+          timedOut: inspected.timedOut,
+          stderr: inspected.stderr,
+        },
+      );
   }
   const identity = options.identity ?? {
     investigationId: randomUUID(),
@@ -189,7 +214,30 @@ export async function runOfflineMaven(
   }
   // Remove even after timeout or a failed start. A failed cleanup is not a pass:
   // a daemon-side container could otherwise survive the client process.
-  await reconcileMavenContainer(identity, execute);
+  try {
+    await reconcileMavenContainer(identity, execute);
+  } catch (cleanupError) {
+    if (runError !== undefined) {
+      if (cleanupError instanceof SubprocessFailureError) {
+        throw new SubprocessFailureError(cleanupError.message, {
+          program: cleanupError.program,
+          exitCode: cleanupError.exitCode,
+          signal: cleanupError.signal,
+          timedOut: cleanupError.timedOut,
+          stderr: cleanupError.stderr,
+          code: cleanupError.code,
+          cause: runError,
+        });
+      }
+      throw new Error(
+        cleanupError instanceof Error
+          ? `${cleanupError.message} (after container run failure)`
+          : "Container cleanup failed after container run failure",
+        { cause: runError },
+      );
+    }
+    throw cleanupError;
+  }
   if (runError) throw runError;
   if (!result) throw new Error("Container did not return a result");
   return result;

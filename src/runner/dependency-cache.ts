@@ -3,10 +3,18 @@ import { dirname, isAbsolute, join, relative } from "node:path";
 import { randomUUID } from "node:crypto";
 import type { MavenExecutor, PinnedRevisions, ProcessResult } from "../contracts/index.js";
 import { prepareRevisions } from "../git/revisions.js";
+import { redactSecrets, serializeFailure, type FailureRecord } from "../diagnostics/failure.js";
 import { durableWrite } from "../storage/fs.js";
 import { runOfflineMaven } from "./maven-runner.js";
 
 export type DependencyCheck = "ready" | "missing_dependency" | "infrastructure_error" | "validation_failed";
+export interface DependencyCheckDetail {
+  status: DependencyCheck;
+  exitCode?: number | null;
+  timedOut?: boolean;
+  stderr?: string;
+  error?: FailureRecord;
+}
 export class DependencyPreparationError extends Error {
   constructor(readonly directory: string, readonly base: DependencyCheck, readonly candidate: DependencyCheck) {
     super(`Dependency preparation did not validate both revisions; evidence retained at ${directory}`);
@@ -64,13 +72,26 @@ export async function prepareOfflineDependencyCache(input: PinnedRevisions & { i
   const seedSummary = copySeed(seed, cache);
   const investigationId = randomUUID();
   durableWrite(join(directory, "intent.json"), JSON.stringify({ baseSha: input.baseSha, headSha: input.headSha, image: input.image, investigationId, seedSummary }));
-  const run = async (workspace: string, role: "base" | "candidate"): Promise<DependencyCheck> => {
-    try { return outcome(await execute({ image: input.image, workspace, cache, cacheType: "bind", timeoutMs: input.timeoutMs, purpose: "dependency-validation", identity: { investigationId, role } })); }
-    catch { return "infrastructure_error"; }
+  const run = async (workspace: string, role: "base" | "candidate"): Promise<DependencyCheckDetail> => {
+    try {
+      const result = await execute({ image: input.image, workspace, cache, cacheType: "bind", timeoutMs: input.timeoutMs, purpose: "dependency-validation", identity: { investigationId, role } });
+      const status = outcome(result);
+      if (status === "ready") return { status };
+      return {
+        status,
+        exitCode: result.code,
+        timedOut: result.timedOut,
+        ...(result.stderr.trim() ? { stderr: redactSecrets(result.stderr.trim()) } : {}),
+      };
+    } catch (error) {
+      return { status: "infrastructure_error", error: serializeFailure(error) };
+    }
   };
-  const base = await run(revisions.base, "base");
-  const candidate = await run(revisions.candidate, "candidate");
-  durableWrite(join(directory, "result.json"), JSON.stringify({ baseSha: input.baseSha, headSha: input.headSha, image: input.image, base, candidate, seedSummary, revisions }));
+  const baseDetail = await run(revisions.base, "base");
+  const candidateDetail = await run(revisions.candidate, "candidate");
+  const base = baseDetail.status;
+  const candidate = candidateDetail.status;
+  durableWrite(join(directory, "result.json"), JSON.stringify({ baseSha: input.baseSha, headSha: input.headSha, image: input.image, base, candidate, checks: { base: baseDetail, candidate: candidateDetail }, seedSummary, revisions }));
   if (base !== "ready" || candidate !== "ready") throw new DependencyPreparationError(directory, base, candidate);
   return { directory, cache, baseSha: input.baseSha, headSha: input.headSha, image: input.image, revisions, seedSummary };
 }

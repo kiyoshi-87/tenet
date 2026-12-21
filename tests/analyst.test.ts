@@ -1,5 +1,6 @@
 import { strict as assert } from 'node:assert';
 import { test } from 'node:test';
+import { createOpenAIAdaptiveProvider } from '@future-agi/omega-core';
 import { functionModel } from '@future-agi/omega-core/testing';
 import { analyzeScenarios } from '../src/scenarios/analyst.js';
 import type { PrEvidence } from '../src/github/pr-evidence.js';
@@ -59,4 +60,58 @@ test('rejects invalid analyst output and oversized PR evidence', async () => {
   const model = functionModel({ id: 'analyst-invalid', respond: () => 'not JSON' });
   await assert.rejects(analyzeScenarios(evidence, model), /invalid JSON/);
   await assert.rejects(analyzeScenarios({ ...evidence, diff: 'x'.repeat(120_001) }, model), /input limit/);
+});
+
+test('ignores reasoning items when Responses API omits top-level output_text', async () => {
+  const scenario = { id: 'boundary', behavior: 'boundary', input: 'zero', expected: 'valid', rationale: 'changed branch', evidenceRefs: [], risk: 0.9, relevance: 0.8, confidence: 0.5 };
+  const makeProvider = (body: unknown) =>
+    createOpenAIAdaptiveProvider({
+      id: 'openrouter:deepseek/deepseek-test',
+      model: 'deepseek/deepseek-test',
+      baseUrl: 'https://openrouter.ai/api/v1',
+      apiKey: 'test-only',
+      apiMode: 'responses',
+      fetch: async () => new Response(JSON.stringify(body), { status: 200, headers: { 'content-type': 'application/json' } }),
+    });
+
+  // Reasoning item contains a draft array; message item contains the real output array.
+  const entries: Array<{ outputShape?: { startsWithArray: boolean } }> = [];
+  const withReasoning = makeProvider({
+    id: 'resp_reasoning',
+    object: 'response',
+    status: 'completed',
+    output: [
+      { type: 'reasoning', content: [{ type: 'reasoning_text', text: 'We need to check draft [{"id":"draft"}] first.' }] },
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: JSON.stringify([scenario]) }] },
+    ],
+    usage: { input_tokens: 100, output_tokens: 50, total_tokens: 250, output_tokens_details: { reasoning_tokens: 100 } },
+  });
+  const selection = await analyzeScenarios(evidence, withReasoning, 3, (entry) => entries.push(entry));
+  assert.equal(selection.selected[0]?.scenario.id, 'boundary');
+  assert.equal(entries[0]?.outputShape?.startsWithArray, true);
+
+  // Reasoning-only payload (no message item) reports missing text after reasoning instead of invalid JSON.
+  const reasoningOnly = makeProvider({
+    id: 'resp_reasoning_only',
+    object: 'response',
+    status: 'completed',
+    output: [
+      { type: 'reasoning', content: [{ type: 'reasoning_text', text: 'We need to think [{"id":"draft"}]' }] },
+    ],
+    usage: { input_tokens: 100, output_tokens: 0, total_tokens: 200, output_tokens_details: { reasoning_tokens: 100 } },
+  });
+  await assert.rejects(analyzeScenarios(evidence, reasoningOnly), /no scenario text after reasoning/);
+
+  // Multiple arrays inside the actual message item are still rejected strictly.
+  const multiInMessage = makeProvider({
+    id: 'resp_multi',
+    object: 'response',
+    status: 'completed',
+    output: [
+      { type: 'reasoning', content: [{ type: 'reasoning_text', text: 'Thinking...' }] },
+      { type: 'message', role: 'assistant', content: [{ type: 'output_text', text: 'First [] and second []' }] },
+    ],
+    usage: { input_tokens: 100, output_tokens: 20, total_tokens: 150, output_tokens_details: { reasoning_tokens: 30 } },
+  });
+  await assert.rejects(analyzeScenarios(evidence, multiInMessage), /multiple_arrays_found/);
 });
