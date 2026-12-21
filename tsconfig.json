@@ -6,6 +6,7 @@
     "strict": true,
     "skipLibCheck": true,
     "outDir": "dist",
+    "sourceMap": true,
     "rootDir": ".",
     "types": ["node"]
   },

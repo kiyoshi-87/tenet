@@ -8,6 +8,7 @@
     "build": "tsc -p tsconfig.json",
     "typecheck": "tsc -p tsconfig.json --noEmit",
     "test": "npm run build && node --test dist/tests/*.test.js",
+    "test:coverage": "npm run build && node -e \"require('node:fs').mkdirSync('coverage', { recursive: true })\" && node --enable-source-maps --test --experimental-test-coverage --test-reporter=spec --test-reporter-destination=stdout --test-reporter=lcov --test-reporter-destination=coverage/lcov.info dist/tests/*.test.js",
     "smoke": "npm run build && node dist/scripts/smoke.js",
     "smoke:live": "npm run build && node dist/scripts/smoke.js --live",
     "fixture:cache": "npm run build && node dist/tests/prepare-fixture-cache.js",
