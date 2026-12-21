@@ -10,6 +10,8 @@ import {
 import { join } from "node:path";
 import type { MavenOutcome } from "../contracts/index.js";
 import { durableWrite } from "../storage/fs.js";
+import { redactSecrets } from "../diagnostics/failure.js";
+import { FINDING_CLASSIFICATIONS, isValidExecutionPair, type Finding } from "../investigation/investigator.js";
 
 interface ReportIdentity {
   repository: string;
@@ -24,6 +26,7 @@ interface ReportIdentity {
 export interface ReportInput extends ReportIdentity {
   suiteBase: { code: number | null; timedOut: boolean };
   suiteCandidate: { code: number | null; timedOut: boolean };
+  findings?: Finding[];
   outcomes: Array<{
     path: string;
     sha256: string;
@@ -147,11 +150,43 @@ export function renderReport(input: AnyReportInput): string {
     )
       throw new Error("Invalid generated-test outcome");
   }
+  if (
+    input.findings !== undefined &&
+    (!Array.isArray(input.findings) ||
+      input.findings.length !== input.outcomes.length ||
+      input.findings.some(
+        (finding) =>
+          !finding ||
+          !FINDING_CLASSIFICATIONS.includes(finding.classification) ||
+          !input.outcomes.some(
+            (outcome) =>
+              outcome.path === finding.path &&
+              outcome.scenarioId === finding.scenarioId,
+          ) ||
+          typeof finding.rootCause !== "string" ||
+          typeof finding.minimalInput !== "string" ||
+          typeof finding.action !== "string" ||
+          typeof finding.confidence !== "number" ||
+          !Number.isFinite(finding.confidence) ||
+          finding.confidence < 0 ||
+          finding.confidence > 1 ||
+          !Array.isArray(finding.codeLocations) ||
+          !Array.isArray(finding.supportingEvidence) ||
+          !Array.isArray(finding.contradictingEvidence) ||
+          !isValidExecutionPair(finding.outcome) ||
+          (finding.outcome.rerun !== undefined &&
+            !isValidExecutionPair(finding.outcome.rerun)),
+      ))
+  )
+    throw new Error("Invalid investigation findings");
+  const safe = (value: string) => redactSecrets(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/[\\`*_\[\]{}()#!|@]/g, "\\$&").replace(/[\r\n]+/g, " ");
   const suite = (value: ReportInput["suiteBase"]) =>
     `exit ${value.code === null ? "unavailable" : value.code}; timeout ${value.timedOut ? "yes" : "no"}`;
   return [
     `<!-- tenet-investigation:${marker} -->`,
-    "## Tenet investigation — preliminary evidence",
+    input.findings
+      ? "## Tenet investigation — classified findings"
+      : "## Tenet investigation — preliminary evidence",
     `Pinned base: \`${input.baseSha}\`  `,
     `Pinned PR head: \`${input.headSha}\``,
     "",
@@ -189,7 +224,21 @@ export function renderReport(input: AnyReportInput): string {
         })
       : ["- No generated-test results available."]),
     "",
-    "These are preliminary execution outcomes, not confirmed regressions. A passing result does not establish full coverage; failing or incompatible tests require investigation and intent evidence. The existing suites and generated tests were run separately.",
+    ...(input.findings ? [
+      "### Investigation findings",
+      ...input.findings.flatMap((finding) => [
+        `- Scenario ${safe(finding.scenarioId)}: **${finding.classification}**; confidence ${finding.confidence}.`,
+        `  - Minimal input: ${safe(finding.minimalInput)}. Root-cause assessment: ${safe(finding.rootCause)}.`,
+        `  - Suggested action: ${safe(finding.action)}.`,
+        ...(finding.outcome.failureSummary ? [`  - Candidate failure: ${safe(finding.outcome.failureSummary)}.`] : []),
+        `  - Code locations (model assessment, not independently verified): ${finding.codeLocations.length ? finding.codeLocations.map(safe).join(", ") : "not identified"}.`,
+        ...finding.supportingEvidence.map((item) => `  - Supporting intent (${safe(item.evidenceRef)}): “${safe(item.quote)}” — ${safe(item.relevance)}.`),
+        ...finding.contradictingEvidence.map((item) => `  - Contradicting intent (${safe(item.evidenceRef)}): “${safe(item.quote)}” — ${safe(item.relevance)}.`),
+        ...(finding.outcome.rerun ? [`  - Confirmation rerun: base **${finding.outcome.rerun.base}**; candidate **${finding.outcome.rerun.candidate}**.`] : ["  - No confirmation rerun recorded."]),
+      ]),
+      "Intent relevance and root cause are model assessments; review the cited evidence. Deterministic gates require matching reruns and relevant explicit intent before confirmation.",
+    ] : ["These are preliminary execution outcomes, not confirmed regressions. A passing result does not establish full coverage; failing or incompatible tests require investigation and intent evidence. The existing suites and generated tests were run separately."]),
+    "Passing selected tests does not prove that no regressions exist. Existing suites and generated tests were run separately.",
     "",
     "### Reproduction",
     `Use the pinned revisions above, integrate the head into the base, and inject the identical frozen tests identified by their SHA-256 hashes. In separate restricted containers using \`${input.image}\` and the prepared read-only Maven cache mounted at \`/cache\`, run \`mvn --offline --batch-mode -Dmaven.repo.local=/cache test\` for each revision. Contact the operator for the frozen test bytes and retained local evidence.`,

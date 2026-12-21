@@ -23,7 +23,7 @@ function isRecord(value: unknown): value is Record<string, unknown> {
  * concatenates part.text from non-message output items (e.g. reasoning) whenever
  * top-level output_text is absent or a refusal part is present.
  */
-function extractResponsesMessageText(raw: unknown): string | undefined {
+export function extractResponsesMessageText(raw: unknown): string | undefined {
   if (!isRecord(raw) || !Array.isArray(raw.output) || raw.output.length === 0) {
     return undefined;
   }
@@ -56,7 +56,7 @@ function extractResponsesMessageText(raw: unknown): string | undefined {
   return parts.join("");
 }
 
-function measureOutputShape(text: string): OutputShape {
+export function measureOutputShape(text: string): OutputShape {
   return {
     startsWithFence: text.startsWith("```"),
     startsWithArray: text.startsWith("["),
