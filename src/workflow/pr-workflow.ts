@@ -1,0 +1,376 @@
+import { createHash, randomUUID } from "node:crypto";
+import {
+  appendFileSync,
+  closeSync,
+  existsSync,
+  fsyncSync,
+  mkdirSync,
+  openSync,
+  readFileSync,
+  readdirSync,
+  writeFileSync,
+} from "node:fs";
+import { join } from "node:path";
+import {
+  AgentWorkflowRunner,
+  OmegaRuntime,
+  ToolRegistry,
+  defineWorkflow,
+  inputStep,
+  outputStep,
+  tool,
+  toolStep,
+  type AgentWorkflowCheckpoint,
+} from "@future-agi/omega-core";
+import type { PrEvidence } from "../github/pr-evidence.js";
+import type { ScenarioSelection } from "../scenarios/selection.js";
+import type { CommandExecutor, FrozenTest } from "../contracts/index.js";
+import { reconcileMavenContainer } from "../runner/maven-runner.js";
+import { restoreFrozenTest } from "../sandbox/frozen-test.js";
+import { durableWrite } from "../storage/fs.js";
+
+export interface PrWorkflowInput {
+  repository: string;
+  number: number;
+  localRepository: string;
+  dataDirectory: string;
+  image: string;
+  cache: string;
+  cacheType?: "bind" | "volume";
+  timeoutMs: number;
+  maxScenarios: number;
+  configurationIdentity?: string;
+  dependencySeed?: string;
+}
+export interface PrWorkflowActions {
+  collect(): Promise<PrEvidence>;
+  prepare(input: PrWorkflowInput, evidence: PrEvidence): Promise<PreparedCache>;
+  analyze(
+    evidence: PrEvidence,
+    maxScenarios: number,
+  ): Promise<ScenarioSelection>;
+  generate(
+    evidence: PrEvidence,
+    selection: ScenarioSelection,
+  ): Promise<
+    Array<{ scenarioId: string; test: FrozenTest; evidenceDirectory: string }>
+  >;
+  execute(
+    input: PrWorkflowInput,
+    evidence: PrEvidence,
+    tests: FrozenTest[],
+    investigationId: string,
+    cache: PreparedCache,
+  ): Promise<unknown>;
+}
+export type PreparedCache =
+  | {
+      status: "ready";
+      cache: string;
+      baseSha: string;
+      headSha: string;
+      image: string;
+    }
+  | { status: "blocked"; reason: string; directory?: string };
+type Saved = {
+  investigationId: string;
+  fingerprint: string;
+  checkpoint: AgentWorkflowCheckpoint;
+};
+
+/** Remove only containers belonging to an interrupted execution; do not restart it automatically. */
+export async function reconcilePrExecution(
+  directory: string,
+  execute?: CommandExecutor,
+): Promise<void> {
+  const identity = JSON.parse(
+    readFileSync(join(directory, "identity.json"), "utf8"),
+  ) as { investigationId?: unknown };
+  const started = JSON.parse(
+    readFileSync(join(directory, "execute.started"), "utf8"),
+  ) as { investigationId?: unknown };
+  if (
+    typeof identity.investigationId !== "string" ||
+    identity.investigationId !== started.investigationId
+  )
+    throw new Error("Investigation identity mismatch");
+  await reconcileMavenContainer(
+    { investigationId: identity.investigationId, role: "base" },
+    execute,
+  );
+  await reconcileMavenContainer(
+    { investigationId: identity.investigationId, role: "candidate" },
+    execute,
+  );
+  durableWrite(
+    join(directory, "execution-reconciliation.json"),
+    JSON.stringify({
+      investigationId: identity.investigationId,
+      reconciledAt: new Date().toISOString(),
+    }),
+  );
+}
+
+/** Persist stage results before checkpointing; uncertain in-flight operations block rather than replay. */
+export async function runPrWorkflow(
+  directory: string,
+  input: PrWorkflowInput,
+  actions: PrWorkflowActions,
+  options: {
+    resume?: boolean;
+    stopAfter?: "collect" | "analyze" | "generate";
+  } = {},
+) {
+  mkdirSync(directory, { recursive: true, mode: 0o700 });
+  const checkpointPath = join(directory, "checkpoint.json");
+  const fingerprint = createHash("sha256")
+    .update(JSON.stringify(input))
+    .digest("hex");
+  if (!options.resume && readdirSync(directory).length !== 0)
+    throw new Error("Investigation directory is not empty");
+  if (options.resume && !existsSync(checkpointPath))
+    throw new Error("Investigation checkpoint is missing");
+  const saved = options.resume
+    ? (JSON.parse(readFileSync(checkpointPath, "utf8")) as Saved)
+    : undefined;
+  if (saved && saved.fingerprint !== fingerprint)
+    throw new Error("Investigation input does not match checkpoint");
+  const investigationId = saved?.investigationId ?? randomUUID();
+  const identityPath = join(directory, "identity.json");
+  if (saved) {
+    const identity = JSON.parse(readFileSync(identityPath, "utf8")) as {
+      investigationId?: unknown;
+      fingerprint?: unknown;
+    };
+    if (
+      identity.investigationId !== investigationId ||
+      identity.fingerprint !== fingerprint
+    )
+      throw new Error("Investigation identity mismatch");
+  } else {
+    const fd = openSync(identityPath, "wx", 0o600);
+    try {
+      writeFileSync(fd, JSON.stringify({ investigationId, fingerprint }));
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    const dirFd = openSync(directory, "r");
+    try {
+      fsyncSync(dirFd);
+    } finally {
+      closeSync(dirFd);
+    }
+    durableWrite(join(directory, "configuration.json"), JSON.stringify(input));
+  }
+  const load = <T>(stage: string): T =>
+    JSON.parse(readFileSync(join(directory, `${stage}.json`), "utf8")) as T;
+  const stage = async (name: string, run: () => Promise<unknown>) => {
+    const artifact = join(directory, `${name}.json`);
+    const marker = join(directory, `${name}.started`);
+    if (existsSync(artifact)) return { artifact: name };
+    let fd: number;
+    try {
+      fd = openSync(marker, "wx", 0o600);
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code === "EEXIST")
+        throw new Error(
+          `${name} was interrupted; manual reconciliation required`,
+        );
+      throw error;
+    }
+    try {
+      writeFileSync(
+        fd,
+        JSON.stringify({
+          investigationId,
+          startedAt: new Date().toISOString(),
+        }),
+      );
+      fsyncSync(fd);
+    } finally {
+      closeSync(fd);
+    }
+    const dirFd = openSync(directory, "r");
+    try {
+      fsyncSync(dirFd);
+    } finally {
+      closeSync(dirFd);
+    }
+    const value = await run();
+    const json = JSON.stringify(value);
+    if (json === undefined || Buffer.byteLength(json) > 16 * 1024 * 1024)
+      throw new Error(`${name} returned invalid or oversized output`);
+    durableWrite(artifact, json);
+    return { artifact: name };
+  };
+  const collect = tool({
+    name: "collect_pr",
+    description: "Collect pinned PR evidence.",
+    inputSchema: {},
+    execute: () =>
+      stage("collect", async () => {
+        const evidence = await actions.collect();
+        if (
+          evidence.repository !== input.repository ||
+          evidence.number !== input.number
+        )
+          throw new Error("PR evidence identity mismatch");
+        return evidence;
+      }),
+  });
+  const prepare = tool({
+    name: "prepare_dependencies",
+    description: "Prepare and validate an offline cache.",
+    inputSchema: {},
+    execute: () =>
+      stage("prepare", async () => {
+        const evidence = load<PrEvidence>("collect");
+        const cache = await actions.prepare(input, evidence);
+        if (
+          cache.status === "ready" &&
+          (cache.baseSha !== evidence.baseSha ||
+            cache.headSha !== evidence.headSha ||
+            cache.image !== input.image ||
+            !cache.cache)
+        )
+          throw new Error("Dependency cache identity mismatch");
+        if (cache.status !== "ready" && cache.status !== "blocked")
+          throw new Error("Invalid dependency cache status");
+        return cache;
+      }),
+  });
+  const analyze = tool({
+    name: "analyze_pr",
+    description: "Analyze evidence with Omega.",
+    inputSchema: {},
+    execute: () =>
+      stage("analyze", () => {
+        if (load<PreparedCache>("prepare").status !== "ready")
+          throw new Error("Dependency preparation blocked; see prepare.json");
+        return actions.analyze(load<PrEvidence>("collect"), input.maxScenarios);
+      }),
+  });
+  const generate = tool({
+    name: "generate_tests",
+    description: "Generate frozen tests.",
+    inputSchema: {},
+    execute: () =>
+      stage("generate", async () => {
+        const selection = load<ScenarioSelection>("analyze");
+        if (
+          !selection.selected.length ||
+          selection.selected.length > input.maxScenarios
+        )
+          throw new Error("No testable selected scenarios");
+        const tests = await actions.generate(
+          load<PrEvidence>("collect"),
+          selection,
+        );
+        if (
+          tests.length !== selection.selected.length ||
+          new Set(tests.map((entry) => entry.scenarioId)).size !==
+            tests.length ||
+          new Set(tests.map((entry) => entry.test.path)).size !==
+            tests.length ||
+          tests.some(
+            (entry) =>
+              !selection.selected.some(
+                ({ scenario }) => scenario.id === entry.scenarioId,
+              ),
+          )
+        )
+          throw new Error("Generated scenario mismatch");
+        tests.forEach(({ test }) => restoreFrozenTest(test));
+        return tests;
+      }),
+  });
+  const execute = tool({
+    name: "execute_tests",
+    description: "Execute pinned suites and frozen tests.",
+    inputSchema: {},
+    execute: () =>
+      stage("execute", async () => {
+        const tests = load<Array<{ test: FrozenTest }>>("generate").map(
+          (entry) => entry.test,
+        );
+        tests.forEach(restoreFrozenTest);
+        const cache = load<PreparedCache>("prepare");
+        if (cache.status !== "ready")
+          throw new Error("Dependency preparation blocked");
+        return actions.execute(
+          input,
+          load<PrEvidence>("collect"),
+          tests,
+          investigationId,
+          cache,
+        );
+      }),
+  });
+  const graph = defineWorkflow({
+    id: "pr-investigation",
+    name: "Pinned PR investigation",
+    steps: [
+      inputStep(),
+      toolStep("collect", collect),
+      toolStep("prepare", prepare),
+      toolStep("analyze", analyze),
+      toolStep("generate", generate),
+      toolStep("execute", execute),
+      outputStep("final", { inputFrom: "nodes.execute" }),
+    ],
+  }).workflow;
+  const drain = new AbortController();
+  const runner = new AgentWorkflowRunner({
+    runtime: new OmegaRuntime({
+      tools: new ToolRegistry()
+        .register(collect)
+        .register(prepare)
+        .register(analyze)
+        .register(generate)
+        .register(execute),
+    }),
+    agents: [],
+    onEvent(event) {
+      appendFileSync(
+        join(directory, "events.jsonl"),
+        JSON.stringify({
+          timestamp: new Date().toISOString(),
+          investigationId,
+          omegaRunId: event.workflowRunId,
+          kind: event.kind,
+          nodeId: event.nodeId,
+        }) + "\n",
+        { mode: 0o600 },
+      );
+      if (event.kind === "workflow.checkpointed" && event.checkpoint) {
+        durableWrite(
+          checkpointPath,
+          JSON.stringify({
+            investigationId,
+            fingerprint,
+            checkpoint: event.checkpoint,
+          } satisfies Saved),
+        );
+        if (
+          !options.resume &&
+          options.stopAfter &&
+          event.checkpoint.phase === "after_superstep" &&
+          event.checkpoint.completedNodeIds.includes(options.stopAfter)
+        )
+          drain.abort();
+      }
+    },
+  });
+  const result = saved
+    ? await runner.resume(
+        graph,
+        { input: saved.checkpoint.state.input },
+        { checkpoint: saved.checkpoint },
+      )
+    : await runner.run(graph, {
+        input: { investigationId },
+        drain: drain.signal,
+      });
+  return { investigationId, result };
+}

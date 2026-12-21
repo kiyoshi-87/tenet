@@ -28,6 +28,13 @@ test('runs the same frozen bytes on two workspaces and preserves raw outcomes', 
   } finally { rmSync(root, { recursive: true, force: true }); }
 });
 
+test('still rejects an empty generated-test list', async () => {
+  const { root, options } = setup();
+  try {
+    await assert.rejects(runDifferential({ ...options, tests: [] }, async () => result), /No generated test files/);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+});
+
 test('rejects overlap, existing test files, and symlink test directories', async () => {
   for (const scenario of ['overlap', 'existing', 'symlink']) {
     const { root, options } = setup();

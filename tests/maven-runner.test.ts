@@ -18,6 +18,15 @@ test('runs offline with fixed restrictions and removes the container', async () 
   assert.ok(calls[1]?.some((arg) => arg.includes(calls[0]![2]!)));
 });
 
+test('dependency validation remains offline and skips tests', async () => {
+  const calls: string[][] = [];
+  await runOfflineMaven({ ...options, purpose: 'dependency-validation' }, async (_program, args) => { calls.push(args); return ok; });
+  assert.ok(calls[0]?.includes('--network=none'));
+  assert.ok(calls[0]?.includes('--offline'));
+  assert.ok(calls[0]?.includes('-DskipTests'));
+  await assert.rejects(runOfflineMaven({ ...options, purpose: 'bad' as never }, async () => ok), /Invalid Maven purpose/);
+});
+
 test('uses only an existing read-only named cache volume', async () => {
   const calls: string[][] = [];
   await runOfflineMaven({ ...options, cache: 'tenet-cache', cacheType: 'volume' }, async (_program, args) => {

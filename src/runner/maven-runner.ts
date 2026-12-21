@@ -119,6 +119,7 @@ export async function runOfflineMaven(
   ) {
     throw new Error("Invalid execution timeout");
   }
+  if (options.purpose !== undefined && options.purpose !== "test" && options.purpose !== "dependency-validation") throw new Error("Invalid Maven purpose");
   const workspace = mountPath(options.workspace);
   const cacheType = options.cacheType ?? "bind";
   if (cacheType !== "bind" && cacheType !== "volume")
@@ -176,6 +177,7 @@ export async function runOfflineMaven(
     "--offline",
     "--batch-mode",
     "-Dmaven.repo.local=/cache",
+    ...(options.purpose === "dependency-validation" ? ["-DskipTests"] : []),
     "test",
   ];
   let runError: unknown;

@@ -1,0 +1,165 @@
+import { existsSync, readFileSync } from "node:fs";
+import { createHash } from "node:crypto";
+import { join } from "node:path";
+import type { FrozenTest, MavenOutcome } from "../contracts/index.js";
+import { restoreFrozenTest } from "../sandbox/frozen-test.js";
+import type { PrWorkflowInput } from "./pr-workflow.js";
+import type { PrEvidence } from "../github/pr-evidence.js";
+import type { ScenarioSelection } from "../scenarios/selection.js";
+import { upsertReport, type CommentApi } from "../github/report.js";
+
+type Revision = { baseSha: string; headSha: string };
+type Result = {
+  suites: {
+    revisions: Revision;
+    base: { code: number | null; timedOut: boolean };
+    candidate: { code: number | null; timedOut: boolean };
+  };
+  generated: {
+    revisions: Revision;
+    outcomes: Array<{
+      path: string;
+      base: MavenOutcome;
+      candidate: MavenOutcome;
+    }>;
+  };
+};
+
+/** Publish only after execution artifacts exist and both workspace pairs match the collected revision. */
+export async function publishPrWorkflow(
+  directory: string,
+  api: CommentApi,
+  authorId: number,
+) {
+  const read = <T>(name: string): T =>
+    JSON.parse(readFileSync(join(directory, name), "utf8")) as T;
+  const identity = read<{ investigationId: string; fingerprint: string }>(
+    "identity.json",
+  );
+  const config = read<PrWorkflowInput>("configuration.json");
+  const fingerprint = createHash("sha256")
+    .update(JSON.stringify(config))
+    .digest("hex");
+  if (identity.fingerprint !== fingerprint)
+    throw new Error("Investigation configuration mismatch");
+  const evidence = read<PrEvidence>("collect.json");
+  if (
+    config.repository !== evidence.repository ||
+    config.number !== evidence.number
+  )
+    throw new Error("Investigation PR mismatch");
+  const preparationPath = join(directory, "prepare.json");
+  if (existsSync(preparationPath)) {
+    const preparation = read<{ status?: unknown; reason?: unknown }>(
+      "prepare.json",
+    );
+    if (preparation.status === "blocked") {
+      const detail =
+        typeof preparation.reason === "string" ? preparation.reason : "";
+      const matches =
+        /^Dependency validation: base=(ready|missing_dependency|infrastructure_error|validation_failed), candidate=(ready|missing_dependency|infrastructure_error|validation_failed)$/.exec(
+          detail,
+        );
+      const reasons = matches ? [matches[1], matches[2]] : [];
+      const reason = reasons.includes("infrastructure_error")
+        ? "infrastructure_error"
+        : reasons.includes("missing_dependency")
+          ? "missing_dependency"
+          : reasons.includes("validation_failed")
+            ? "validation_failed"
+            : "preparation_error";
+      return upsertReport(
+        join(directory, "publication"),
+        {
+          repository: evidence.repository,
+          number: evidence.number,
+          baseSha: evidence.baseSha,
+          headSha: evidence.headSha,
+          investigationId: identity.investigationId,
+          issueNumbers: evidence.issues.map((issue) => issue.number),
+          issueReferencesTruncated: evidence.issueReferencesTruncated,
+          image: config.image,
+          status: "blocked",
+          reason,
+        },
+        api,
+        authorId,
+      );
+    }
+    if (preparation.status !== "ready")
+      throw new Error("Invalid preparation status");
+  }
+  const result = read<Result>("execute.json");
+  const generated =
+    read<Array<{ scenarioId: string; test: FrozenTest }>>("generate.json");
+  const selection = read<ScenarioSelection>("analyze.json");
+  if (
+    !Array.isArray(generated) ||
+    !Array.isArray(selection.selected) ||
+    generated.length !== selection.selected.length ||
+    new Set(generated.map((entry) => entry.scenarioId)).size !==
+      generated.length
+  )
+    throw new Error("Generated scenario mismatch");
+  const tests = generated.map((entry) => entry.test);
+  tests.forEach(restoreFrozenTest);
+  if (
+    tests.length === 0 ||
+    tests.length !== result.generated.outcomes.length ||
+    new Set(tests.map((test) => test.path)).size !== tests.length
+  )
+    throw new Error("Generated evidence mismatch");
+  const outcomes = result.generated.outcomes.map((outcome) => {
+    const entry = generated.find((item) => item.test.path === outcome.path);
+    if (!entry) throw new Error("Generated evidence mismatch");
+    const matched = selection.selected.filter(
+      ({ scenario }) => scenario.id === entry.scenarioId,
+    );
+    if (
+      matched.length !== 1 ||
+      !Array.isArray(matched[0]!.scenario.evidenceRefs)
+    )
+      throw new Error("Generated scenario mismatch");
+    const refs = matched[0]!.scenario.evidenceRefs;
+    const citedIssueNumbers = evidence.issues
+      .map((issue) => issue.number)
+      .filter((id) => refs.includes(`issue:${id}`));
+    return {
+      ...outcome,
+      sha256: entry.test.sha256,
+      scenarioId: entry.scenarioId,
+      citedIssueNumbers,
+      citesPrBody: Boolean(evidence.body) && refs.includes("pr:body"),
+    };
+  });
+  if (new Set(outcomes.map((outcome) => outcome.path)).size !== outcomes.length)
+    throw new Error("Generated evidence mismatch");
+  for (const revision of [
+    result.suites.revisions,
+    result.generated.revisions,
+  ]) {
+    if (
+      revision.baseSha !== evidence.baseSha ||
+      revision.headSha !== evidence.headSha
+    )
+      throw new Error("Execution revision mismatch");
+  }
+  return upsertReport(
+    join(directory, "publication"),
+    {
+      repository: evidence.repository,
+      number: evidence.number,
+      baseSha: evidence.baseSha,
+      headSha: evidence.headSha,
+      investigationId: identity.investigationId,
+      issueNumbers: evidence.issues.map((issue) => issue.number),
+      issueReferencesTruncated: evidence.issueReferencesTruncated,
+      image: config.image,
+      suiteBase: result.suites.base,
+      suiteCandidate: result.suites.candidate,
+      outcomes,
+    },
+    api,
+    authorId,
+  );
+}
