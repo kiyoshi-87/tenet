@@ -1,6 +1,7 @@
 import { posix } from "node:path";
 
 import type { WorkspaceChange } from "../contracts/index.js";
+import { compareWorkspaceNames } from "./string-order.js";
 export type { WorkspaceChange } from "../contracts/index.js";
 
 /**
@@ -39,5 +40,5 @@ export function validateTestEdits(
     }
     paths.add(path);
   }
-  return [...paths].sort();
+  return [...paths].sort(compareWorkspaceNames);
 }

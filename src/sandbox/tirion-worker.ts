@@ -211,7 +211,9 @@ export async function generateWithTirion(
     !output ||
     typeof output !== "object" ||
     Array.isArray(output) ||
-    Object.keys(output).sort().join(",") !== "content,path" ||
+    Object.keys(output).length !== 2 ||
+    !Object.hasOwn(output, "path") ||
+    !Object.hasOwn(output, "content") ||
     !("path" in output) ||
     typeof output.path !== "string" ||
     !("content" in output) ||

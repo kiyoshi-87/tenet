@@ -12,6 +12,7 @@ import { openReadNoFollow } from "../storage/fs.js";
 import { SNAPSHOT_LIMITS } from "../config.js";
 import { freezeTest } from "./frozen-test.js";
 import { validateTestEdits } from "./test-edit-policy.js";
+import { compareWorkspaceNames } from "./string-order.js";
 import type { FrozenTest, WorkspaceChange } from "../contracts/index.js";
 
 type Entry = {
@@ -37,7 +38,7 @@ export function snapshotWorkspace(root: string): WorkspaceSnapshot {
         mode: info.mode,
         digest: "",
       });
-      for (const child of readdirSync(full).sort())
+      for (const child of readdirSync(full).sort(compareWorkspaceNames))
         visit(relative ? `${relative}/${child}` : child);
     } else if (info.isSymbolicLink()) {
       snapshot.set(relative, {
