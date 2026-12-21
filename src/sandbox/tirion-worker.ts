@@ -9,6 +9,7 @@ import {
 } from "node:fs";
 import { basename, join } from "node:path";
 import { WORKER_LIMITS } from "../config.js";
+import { extractSubprocessDetails, SubprocessFailureError } from "../diagnostics/failure.js";
 import { freezeTest } from "./frozen-test.js";
 import type { FrozenTest } from "../contracts/index.js";
 import { validateTestEdits } from "./test-edit-policy.js";
@@ -47,7 +48,20 @@ export const executeWorker: WorkerExecutor = (args, timeoutMs) =>
       },
       (error, stdout, stderr) => {
         if (error) {
-          reject(new Error(`Isolated Tirion failed: ${error.message}`));
+          const details = extractSubprocessDetails(error);
+          const failure = new SubprocessFailureError(
+            `Isolated Tirion failed: ${error.message}`,
+            {
+              program: "/usr/bin/bwrap",
+              exitCode: details.exitCode ?? null,
+              signal: details.signal ?? null,
+              timedOut: details.timedOut ?? false,
+              stderr: stderr || details.stderr || "",
+              code: details.code,
+              cause: error,
+            },
+          );
+          reject(failure);
           return;
         }
         resolve({ stdout, stderr });

@@ -9,6 +9,7 @@ import {
   prepareOfflineDependencyCache,
 } from "../runner/dependency-cache.js";
 import { runSeparateExecutions } from "../runner/separate-executions.js";
+import { serializeFailure } from "../diagnostics/failure.js";
 import type { PrWorkflowActions, PrWorkflowInput } from "./pr-workflow.js";
 
 /** Compose real adapters; the caller supplies credentials and a locally prepared trusted repository. */
@@ -54,9 +55,11 @@ export function createPrWorkflowActions(
             reason: `Dependency validation: base=${error.base}, candidate=${error.candidate}`,
             directory: error.directory,
           };
+        const failure = serializeFailure(error);
         return {
           status: "blocked",
-          reason: "Dependency preparation failed before validation",
+          reason: `Dependency preparation failed before validation: ${failure.name}: ${failure.message}`,
+          error: failure,
         };
       }
     },

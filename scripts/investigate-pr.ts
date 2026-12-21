@@ -1,9 +1,18 @@
-import { existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
+import { appendFileSync, existsSync, mkdirSync, readFileSync, statSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { basename, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
-import { createOpenAIAdaptiveProvider } from "@future-agi/omega-core";
+import { createOpenAIAdaptiveProvider, type AgentWorkflowRunOutput } from "@future-agi/omega-core";
+import {
+  collectEnvSecrets,
+  extractSubprocessDetails,
+  formatFailureSummary,
+  redactSecrets,
+  serializeFailure,
+  SubprocessFailureError,
+  type FailureRecord,
+} from "../src/diagnostics/failure.js";
 import { githubRead } from "../src/github/pr-evidence.js";
 import { githubApiRequest, githubCommentApi } from "../src/github/comment-api.js";
 import { createPrWorkflowActions } from "../src/workflow/pr-actions.js";
@@ -57,12 +66,95 @@ export function createAnalystProvider(model: string, apiKey: string, fetchOverri
   return createOpenAIAdaptiveProvider({ id: model, model: model.slice("openrouter:".length), baseUrl: "https://openrouter.ai/api/v1", apiKey, apiMode: "responses", reasoningEffort: "medium", defaultMaxOutputTokens: ANALYST_MAX_OUTPUT_TOKENS, timeoutMs: ANALYST_TIMEOUT_MS, totalTimeoutMs: ANALYST_TIMEOUT_MS, ...(fetchOverride ? { fetch: fetchOverride } : {}) });
 }
 
+function readLatestStageError(directory: string, nodeId?: string): FailureRecord | undefined {
+  const errorsPath = join(directory, "errors.jsonl");
+  if (!existsSync(errorsPath)) return undefined;
+  const lines = readFileSync(errorsPath, "utf8").trim().split("\n").filter(Boolean);
+  for (let i = lines.length - 1; i >= 0; i--) {
+    try {
+      const parsed = JSON.parse(lines[i]!) as { stage?: unknown; error?: FailureRecord };
+      if (!parsed.error || typeof parsed.error !== "object") continue;
+      if (!nodeId || parsed.stage === nodeId) return parsed.error;
+    } catch { /* Skip malformed line and inspect earlier records. */ }
+  }
+  return undefined;
+}
+
+class InvestigationSummaryError extends Error {
+  constructor(summary: string) {
+    super(summary);
+    this.name = "InvestigationSummaryError";
+  }
+}
+
+export function buildInvestigationFailureSummary(
+  result: Pick<AgentWorkflowRunOutput, "status" | "steps" | "statusReason" | "stopReason" | "refusal">,
+  directory: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string {
+  const extraSecrets = collectEnvSecrets(env);
+  const failedStep = result.steps.find((step) => step.status === "failed");
+  const nodeId = failedStep?.nodeId;
+  const recorded = readLatestStageError(directory, nodeId);
+  const fallbackRecord: FailureRecord = {
+    name: "WorkflowFailure",
+    message: redactSecrets(
+      failedStep?.error ??
+        result.refusal?.cause ??
+        result.refusal?.code ??
+        result.statusReason ??
+        result.stopReason?.message ??
+        `Investigation ended with status ${result.status}`,
+      { extraSecrets },
+    ),
+    ...(result.refusal?.code ? { code: result.refusal.code } : {}),
+  };
+  const logPaths = [join(directory, "events.jsonl")];
+  const errorsPath = join(directory, "errors.jsonl");
+  if (existsSync(errorsPath)) logPaths.push(errorsPath);
+  const usagePath = join(directory, "model-usage.jsonl");
+  if (nodeId === "analyze" && existsSync(usagePath)) logPaths.push(usagePath);
+  if (nodeId === "prepare") {
+    const preparePath = join(directory, "prepare.json");
+    if (existsSync(preparePath)) logPaths.push(preparePath);
+  }
+  return formatFailureSummary(recorded ?? fallbackRecord, {
+    status: result.status,
+    nodeId,
+    statusReason: result.statusReason,
+    stopReason: result.stopReason?.message,
+    logPaths,
+  });
+}
+
+function inspectDockerImage(image: string): void {
+  try {
+    execFileSync("docker", ["image", "inspect", image], {
+      stdio: ["ignore", "pipe", "pipe"],
+      timeout: 10_000,
+    });
+  } catch (error) {
+    const details = extractSubprocessDetails(error);
+    const stderr = details.stderr ?? "";
+    const message = error instanceof Error ? error.message : String(error);
+    throw new SubprocessFailureError(`Docker image inspection failed: ${message}`, {
+      program: "docker",
+      exitCode: details.exitCode ?? null,
+      signal: details.signal ?? null,
+      timedOut: details.timedOut ?? false,
+      stderr,
+      code: details.code,
+      cause: error,
+    });
+  }
+}
+
 async function main() {
   const args = process.argv.slice(2);
   if (args.some((arg) => !["--resume", "--publish"].includes(arg))) throw new Error("Unknown argument");
   const publish = args.includes("--publish");
   const config = readInvestigationConfig(process.env, publish);
-  execFileSync("docker", ["image", "inspect", config.input.image], { stdio: "ignore", timeout: 10_000 });
+  inspectDockerImage(config.input.image);
   mkdirSync(config.input.dataDirectory, { recursive: true, mode: 0o700 });
   const model = createAnalystProvider(config.model, required(process.env, "OPENROUTER_API_KEY"));
   const actions = createPrWorkflowActions(config.input, githubRead(config.token), model, config.worker, join(config.directory, "model-usage.jsonl"), config.maxModelCalls);
@@ -77,7 +169,41 @@ async function main() {
         console.log(JSON.stringify({ investigationId: run.investigationId, omegaRunId: run.result.id, publication: receipt, status: "blocked" }));
       }
     }
-    throw new Error(`Investigation ended with status ${run.result.status}; see local events`);
+    const failedStep = run.result.steps.find((step) => step.status === "failed");
+    if (!readLatestStageError(config.directory, failedStep?.nodeId)) {
+      appendFileSync(
+        join(config.directory, "errors.jsonl"),
+        JSON.stringify({
+          timestamp: new Date().toISOString(),
+          investigationId: run.investigationId,
+          stage: failedStep?.nodeId,
+          error: {
+            name: "WorkflowFailure",
+            message: redactSecrets(
+              failedStep?.error ??
+                run.result.refusal?.cause ??
+                run.result.refusal?.code ??
+                run.result.statusReason ??
+                run.result.stopReason?.message ??
+                `Investigation ended with status ${run.result.status}`,
+              { extraSecrets: collectEnvSecrets(process.env) },
+            ),
+            ...(run.result.refusal?.code ? { code: run.result.refusal.code } : {}),
+            ...(run.result.statusReason || run.result.stopReason || run.result.refusal
+              ? {
+                  details: {
+                    ...(run.result.statusReason ? { statusReason: run.result.statusReason } : {}),
+                    ...(run.result.stopReason ? { stopReason: run.result.stopReason.message } : {}),
+                    ...(run.result.refusal ? { refusal: run.result.refusal } : {}),
+                  },
+                }
+              : {}),
+          },
+        }) + "\n",
+        { mode: 0o600 },
+      );
+    }
+    throw new InvestigationSummaryError(buildInvestigationFailureSummary(run.result, config.directory, process.env));
   }
   if (publish) {
     const api = githubCommentApi(config.input.repository, config.input.number, githubApiRequest(config.token!));
@@ -86,5 +212,13 @@ async function main() {
   } else console.log(JSON.stringify({ investigationId: run.investigationId, omegaRunId: run.result.id, publication: "not requested" }));
 }
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
-  main().catch((error: unknown) => { console.error(error instanceof Error ? error.message : "Investigation failed"); process.exitCode = 1; });
+  main().catch((error: unknown) => {
+    if (error instanceof InvestigationSummaryError) {
+      console.error(error.message);
+    } else {
+      const record = serializeFailure(error, { extraSecrets: collectEnvSecrets(process.env) });
+      console.error(formatFailureSummary(record));
+    }
+    process.exitCode = 1;
+  });
 }

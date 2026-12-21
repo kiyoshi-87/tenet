@@ -28,6 +28,7 @@ import type { CommandExecutor, FrozenTest } from "../contracts/index.js";
 import { reconcileMavenContainer } from "../runner/maven-runner.js";
 import { restoreFrozenTest } from "../sandbox/frozen-test.js";
 import { durableWrite } from "../storage/fs.js";
+import { redactSecrets, redactValue, serializeFailure, type FailureRecord } from "../diagnostics/failure.js";
 
 export interface PrWorkflowInput {
   repository: string;
@@ -71,7 +72,7 @@ export type PreparedCache =
       headSha: string;
       image: string;
     }
-  | { status: "blocked"; reason: string; directory?: string };
+  | { status: "blocked"; reason: string; directory?: string; error?: FailureRecord };
 type Saved = {
   investigationId: string;
   fingerprint: string;
@@ -197,7 +198,22 @@ export async function runPrWorkflow(
     } finally {
       closeSync(dirFd);
     }
-    const value = await run();
+    let value: unknown;
+    try {
+      value = await run();
+    } catch (error) {
+      appendFileSync(
+        join(directory, "errors.jsonl"),
+        JSON.stringify({
+          timestamp: new Date().toISOString(),
+          investigationId,
+          stage: name,
+          error: serializeFailure(error),
+        }) + "\n",
+        { mode: 0o600 },
+      );
+      throw error;
+    }
     const json = JSON.stringify(value);
     if (json === undefined || Buffer.byteLength(json) > 16 * 1024 * 1024)
       throw new Error(`${name} returned invalid or oversized output`);
@@ -332,15 +348,28 @@ export async function runPrWorkflow(
     }),
     agents: [],
     onEvent(event) {
+      const entry: Record<string, unknown> = {
+        timestamp: new Date().toISOString(),
+        investigationId,
+        omegaRunId: event.workflowRunId,
+        kind: event.kind,
+        nodeId: event.nodeId,
+      };
+      if (event.nodeKind !== undefined) entry.nodeKind = event.nodeKind;
+      if (event.superstep !== undefined) entry.superstep = event.superstep;
+      if (event.attempt !== undefined) entry.attempt = event.attempt;
+      if (event.error !== undefined) entry.error = redactSecrets(event.error);
+      if (
+        event.metadata !== undefined &&
+        (event.kind === "workflow.step.failed" ||
+          event.kind === "workflow.step.retrying" ||
+          event.kind === "workflow.failed")
+      ) {
+        entry.metadata = redactValue(event.metadata);
+      }
       appendFileSync(
         join(directory, "events.jsonl"),
-        JSON.stringify({
-          timestamp: new Date().toISOString(),
-          investigationId,
-          omegaRunId: event.workflowRunId,
-          kind: event.kind,
-          nodeId: event.nodeId,
-        }) + "\n",
+        JSON.stringify(entry) + "\n",
         { mode: 0o600 },
       );
       if (event.kind === "workflow.checkpointed" && event.checkpoint) {
