@@ -79,6 +79,17 @@ export async function runDifferential(
   options: DifferentialOptions,
   execute: MavenExecutor = runOfflineMaven,
 ): Promise<{ base: ProcessResult; candidate: ProcessResult }> {
+  return runInWorkspaces(options, execute, false);
+}
+
+export async function runExistingDifferential(
+  options: Omit<DifferentialOptions, "tests">,
+  execute: MavenExecutor = runOfflineMaven,
+): Promise<{ base: ProcessResult; candidate: ProcessResult }> {
+  return runInWorkspaces({ ...options, tests: [] }, execute, true);
+}
+
+async function runInWorkspaces(options: DifferentialOptions, execute: MavenExecutor, existingOnly: boolean): Promise<{ base: ProcessResult; candidate: ProcessResult }> {
   const base = realpathSync(options.base);
   const candidate = realpathSync(options.candidate);
   const cache =
@@ -96,6 +107,8 @@ export async function runDifferential(
   ) {
     throw new Error("Workspaces and cache must be separate");
   }
+  if (existingOnly)
+    return runExistingSuites(options, execute, base, candidate, cache);
   validateTestEdits(
     options.tests.map(({ path }) => ({
       path,
@@ -146,5 +159,12 @@ export async function runDifferential(
       : {}),
   });
   verifyTests(candidate, options.tests);
+  return { base: baseResult, candidate: candidateResult };
+}
+
+async function runExistingSuites(options: DifferentialOptions, execute: MavenExecutor, base: string, candidate: string, cache: string): Promise<{ base: ProcessResult; candidate: ProcessResult }> {
+  const settings = { image: options.image, cache, cacheType: options.cacheType, timeoutMs: options.timeoutMs };
+  const baseResult = await execute({ ...settings, workspace: base, ...(options.investigationId ? { identity: { investigationId: options.investigationId, role: "base" as const } } : {}) });
+  const candidateResult = await execute({ ...settings, workspace: candidate, ...(options.investigationId ? { identity: { investigationId: options.investigationId, role: "candidate" as const } } : {}) });
   return { base: baseResult, candidate: candidateResult };
 }

@@ -17,6 +17,7 @@ export interface MavenRun {
   cache: string;
   cacheType?: "bind" | "volume";
   timeoutMs: number;
+  purpose?: "test" | "dependency-validation";
   identity?: ContainerIdentity;
 }
 
