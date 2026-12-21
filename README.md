@@ -10,6 +10,8 @@ A local live fixture run generated a JUnit test using Tirion with agent tools di
 
 The controlled fixture slice does not establish general-repository safety. Omega reports that no durable tool journal is configured; an interrupted differential stage currently blocks rather than being retried. A reconciliation helper can remove known containers, but automatic stage reset and retry have not been demonstrated. Compilation and infrastructure outcomes are conservatively classified; unrecognized or missing reports are not passes.
 
+The host tools require trusted system executables: Git and Bubblewrap at `/usr/bin/git` and `/usr/bin/bwrap`, and Docker available in `/usr/bin` or `/bin`. These directories and their executables must not be writable by untrusted users; Tenet does not verify their ownership or permissions. Host commands do not inherit the caller's `PATH`.
+
 ## Local fixture cache
 
 The checked-in cache helper verifies the exact trusted fixture contents, copies them into a private scratch directory, and warms a new Docker volume in restricted containers without credentials or sensitive mounts. It needs network access during preparation; it does not enforce a registry-only egress policy. Test execution uses the prepared volume read-only with network disabled. An empty-cache offline run failed on a missing plugin, and a helper-prepared cache was used successfully for both fixture revisions. Do not use this helper to run arbitrary repository builds with network access or credentials.

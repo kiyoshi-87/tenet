@@ -55,7 +55,7 @@ export function prepareRevisions(input: PinnedRevisions): PreparedRevisions {
   const base = join(directory, "base");
   const candidate = join(directory, "candidate");
   const env = {
-    PATH: process.env.PATH ?? "/usr/bin:/bin",
+    PATH: "/usr/bin:/bin",
     HOME: directory,
     GIT_CONFIG_NOSYSTEM: "1",
     GIT_CONFIG_GLOBAL: "/dev/null",
@@ -64,7 +64,7 @@ export function prepareRevisions(input: PinnedRevisions): PreparedRevisions {
   };
   const git = (args: string[], cwd = directory): string =>
     execFileSync(
-      "git",
+      "/usr/bin/git",
       [
         "-c",
         "core.hooksPath=/dev/null",

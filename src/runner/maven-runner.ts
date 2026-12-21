@@ -15,7 +15,7 @@ export const executeCommand: CommandExecutor = (program, args, timeoutMs) =>
       {
         timeout: timeoutMs,
         maxBuffer: 4 * 1024 * 1024,
-        env: { PATH: process.env.PATH ?? "/usr/bin:/bin" },
+        env: { PATH: "/usr/bin:/bin" },
       },
       (error, stdout, stderr) => {
         if (error && typeof error.code !== "number" && !error.killed) {

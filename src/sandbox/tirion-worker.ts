@@ -38,7 +38,7 @@ const schema = JSON.stringify({
 export const executeWorker: WorkerExecutor = (args, timeoutMs) =>
   new Promise((resolve, reject) => {
     execFile(
-      "bwrap",
+      "/usr/bin/bwrap",
       args,
       {
         timeout: timeoutMs,
