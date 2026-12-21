@@ -1,12 +1,13 @@
 import { existsSync, readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
-import type { FrozenTest, MavenOutcome } from "../contracts/index.js";
+import type { FrozenTest } from "../contracts/index.js";
 import { restoreFrozenTest } from "../sandbox/frozen-test.js";
 import type { PrWorkflowInput } from "./pr-workflow.js";
 import type { PrEvidence } from "../github/pr-evidence.js";
 import type { ScenarioSelection } from "../scenarios/selection.js";
 import { upsertReport, type CommentApi } from "../github/report.js";
+import { recomputeFindings, type GeneratedOutcome } from "../investigation/investigator.js";
 
 type Revision = { baseSha: string; headSha: string };
 type Result = {
@@ -17,11 +18,8 @@ type Result = {
   };
   generated: {
     revisions: Revision;
-    outcomes: Array<{
-      path: string;
-      base: MavenOutcome;
-      candidate: MavenOutcome;
-    }>;
+    outcomes: GeneratedOutcome[];
+    rerun?: { revisions: Revision };
   };
 };
 
@@ -134,15 +132,26 @@ export async function publishPrWorkflow(
   });
   if (new Set(outcomes.map((outcome) => outcome.path)).size !== outcomes.length)
     throw new Error("Generated evidence mismatch");
+  if (result.generated.outcomes.some((outcome) => outcome.rerun) && !result.generated.rerun?.revisions)
+    throw new Error("Missing confirmation revision evidence");
   for (const revision of [
     result.suites.revisions,
     result.generated.revisions,
+    ...(result.generated.rerun ? [result.generated.rerun.revisions] : []),
   ]) {
     if (
       revision.baseSha !== evidence.baseSha ||
       revision.headSha !== evidence.headSha
     )
       throw new Error("Execution revision mismatch");
+  }
+  const investigationPath = join(directory, "investigate.json");
+  let findings;
+  if (existsSync(investigationPath)) {
+    const investigation = read<{ status?: unknown; findings?: unknown }>("investigate.json");
+    if (investigation.status === "complete")
+      findings = recomputeFindings(evidence, selection, generated, result.generated.outcomes, investigation.findings);
+    else if (investigation.status !== "unavailable") throw new Error("Invalid investigation status");
   }
   return upsertReport(
     join(directory, "publication"),
@@ -158,6 +167,7 @@ export async function publishPrWorkflow(
       suiteBase: result.suites.base,
       suiteCandidate: result.suites.candidate,
       outcomes,
+      ...(findings ? { findings } : {}),
     },
     api,
     authorId,

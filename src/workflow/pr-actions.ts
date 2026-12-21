@@ -9,8 +9,29 @@ import {
   prepareOfflineDependencyCache,
 } from "../runner/dependency-cache.js";
 import { runSeparateExecutions } from "../runner/separate-executions.js";
+import { investigate, type GeneratedOutcome } from "../investigation/investigator.js";
 import { serializeFailure } from "../diagnostics/failure.js";
 import type { PrWorkflowActions, PrWorkflowInput } from "./pr-workflow.js";
+
+function hasMatchingRevision(value: unknown, baseSha: string, headSha: string): boolean {
+  if (!value || typeof value !== "object") return false;
+  const rev = value as { baseSha?: unknown; headSha?: unknown };
+  return rev.baseSha === baseSha && rev.headSha === headSha;
+}
+
+function readExecutionOutcomes(execution: unknown, baseSha: string, headSha: string): GeneratedOutcome[] {
+  if (!execution || typeof execution !== "object") throw new Error("Investigation execution revision mismatch");
+  const generated = (execution as { generated?: unknown }).generated;
+  if (!generated || typeof generated !== "object") throw new Error("Investigation execution revision mismatch");
+  const { revisions, rerun, outcomes } = generated as { revisions?: unknown; rerun?: unknown; outcomes?: unknown };
+  if (!hasMatchingRevision(revisions, baseSha, headSha)) throw new Error("Investigation execution revision mismatch");
+  if (rerun !== undefined) {
+    const rerunRevisions = rerun && typeof rerun === "object" ? (rerun as { revisions?: unknown }).revisions : undefined;
+    if (!hasMatchingRevision(rerunRevisions, baseSha, headSha)) throw new Error("Investigation execution revision mismatch");
+  }
+  if (!Array.isArray(outcomes)) throw new Error("Investigation execution revision mismatch");
+  return outcomes as GeneratedOutcome[];
+}
 
 /** Compose real adapters; the caller supplies credentials and a locally prepared trusted repository. */
 export function createPrWorkflowActions(
@@ -21,6 +42,14 @@ export function createPrWorkflowActions(
   usagePath?: string,
   maxModelCalls = 2,
 ): PrWorkflowActions {
+  const logUsage = usagePath
+    ? (entry: Record<string, unknown>) =>
+        appendFileSync(
+          usagePath,
+          JSON.stringify({ timestamp: new Date().toISOString(), ...entry }) + "\n",
+          { mode: 0o600 },
+        )
+    : undefined;
   return {
     collect: () => fetchPrEvidence(input.repository, input.number, read),
     prepare: async (options, evidence) => {
@@ -64,23 +93,7 @@ export function createPrWorkflowActions(
       }
     },
     analyze: (evidence, maxScenarios) =>
-      analyzeScenarios(
-        evidence,
-        model,
-        maxScenarios,
-        usagePath
-          ? (entry) =>
-              appendFileSync(
-                usagePath,
-                JSON.stringify({
-                  timestamp: new Date().toISOString(),
-                  ...entry,
-                }) + "\n",
-                { mode: 0o600 },
-              )
-          : undefined,
-        maxModelCalls,
-      ),
+      analyzeScenarios(evidence, model, maxScenarios, logUsage, maxModelCalls),
     generate: (evidence, selection) =>
       generateScenarioTests(evidence, selection, worker),
     execute: async (options, evidence, tests, investigationId, cache) => {
@@ -119,8 +132,22 @@ export function createPrWorkflowActions(
           base: summary(result.generated.base),
           candidate: summary(result.generated.candidate),
           outcomes: result.generated.outcomes,
+          ...(result.generated.rerun ? { rerun: { revisions: result.generated.rerun.revisions, base: summary(result.generated.rerun.base), candidate: summary(result.generated.rerun.candidate) } } : {}),
         },
       };
+    },
+    investigate: async (evidence, selection, generated, execution) => {
+      const outcomes = readExecutionOutcomes(execution, evidence.baseSha, evidence.headSha);
+      const findings = await investigate(
+        evidence,
+        selection,
+        generated,
+        outcomes,
+        model,
+        logUsage ? (entry) => logUsage({ stage: "investigate", ...entry }) : undefined,
+        maxModelCalls,
+      );
+      return { status: "complete", findings };
     },
   };
 }

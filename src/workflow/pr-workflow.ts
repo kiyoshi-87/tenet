@@ -63,6 +63,12 @@ export interface PrWorkflowActions {
     investigationId: string,
     cache: PreparedCache,
   ): Promise<unknown>;
+  investigate?(
+    evidence: PrEvidence,
+    selection: ScenarioSelection,
+    generated: Array<{ scenarioId: string; test: FrozenTest; evidenceDirectory: string }>,
+    execution: unknown,
+  ): Promise<unknown>;
 }
 export type PreparedCache =
   | {
@@ -323,6 +329,20 @@ export async function runPrWorkflow(
         );
       }),
   });
+  const investigate = tool({
+    name: "investigate_results",
+    description: "Investigate execution outcomes and relevant intent.",
+    inputSchema: {},
+    execute: () => stage("investigate", async () => {
+      if (!actions.investigate) return { status: "unavailable", findings: [] };
+      return actions.investigate(
+        load<PrEvidence>("collect"),
+        load<ScenarioSelection>("analyze"),
+        load<Array<{ scenarioId: string; test: FrozenTest; evidenceDirectory: string }>>("generate"),
+        load<unknown>("execute"),
+      );
+    }),
+  });
   const graph = defineWorkflow({
     id: "pr-investigation",
     name: "Pinned PR investigation",
@@ -333,7 +353,8 @@ export async function runPrWorkflow(
       toolStep("analyze", analyze),
       toolStep("generate", generate),
       toolStep("execute", execute),
-      outputStep("final", { inputFrom: "nodes.execute" }),
+      toolStep("investigate", investigate),
+      outputStep("final", { inputFrom: "nodes.investigate" }),
     ],
   }).workflow;
   const drain = new AbortController();
@@ -344,7 +365,8 @@ export async function runPrWorkflow(
         .register(prepare)
         .register(analyze)
         .register(generate)
-        .register(execute),
+        .register(execute)
+        .register(investigate),
     }),
     agents: [],
     onEvent(event) {
