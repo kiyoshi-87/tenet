@@ -1,4 +1,4 @@
-import { existsSync, readFileSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { FrozenTest } from "../contracts/index.js";
@@ -6,7 +6,7 @@ import { restoreFrozenTest } from "../sandbox/frozen-test.js";
 import type { PrWorkflowInput } from "./pr-workflow.js";
 import type { PrEvidence } from "../github/pr-evidence.js";
 import type { ScenarioSelection } from "../scenarios/selection.js";
-import { upsertReport, type CommentApi } from "../github/report.js";
+import { upsertReport, type CommentApi, type PublicationLineage } from "../github/report.js";
 import { recomputeFindings, type GeneratedOutcome } from "../investigation/investigator.js";
 
 type Revision = { baseSha: string; headSha: string };
@@ -22,6 +22,39 @@ type Result = {
     rerun?: { revisions: Revision };
   };
 };
+
+function latestAttemptLineage(directory: string, investigationId: string): PublicationLineage | undefined {
+  let latest: { startedAt: string; attemptId: string; omegaRunId?: string } | undefined;
+  for (const name of readdirSync(directory)) {
+    if (!/^attempt-.*\.json$/.test(name)) continue;
+    try {
+      const record = JSON.parse(readFileSync(join(directory, name), "utf8")) as {
+        investigationId?: unknown;
+        attemptId?: unknown;
+        startedAt?: unknown;
+        omegaRunId?: unknown;
+      };
+      if (
+        record.investigationId !== investigationId ||
+        typeof record.attemptId !== "string" ||
+        typeof record.startedAt !== "string"
+      )
+        continue;
+      if (!latest || record.startedAt > latest.startedAt) {
+        latest = {
+          startedAt: record.startedAt,
+          attemptId: record.attemptId,
+          ...(typeof record.omegaRunId === "string" ? { omegaRunId: record.omegaRunId } : {}),
+        };
+      }
+    } catch { /* Ignore unreadable attempt record. */ }
+  }
+  if (!latest) return undefined;
+  return {
+    attemptId: latest.attemptId,
+    ...(latest.omegaRunId ? { omegaRunId: latest.omegaRunId } : {}),
+  };
+}
 
 /** Publish only after execution artifacts exist and both workspace pairs match the collected revision. */
 export async function publishPrWorkflow(
@@ -46,6 +79,7 @@ export async function publishPrWorkflow(
     config.number !== evidence.number
   )
     throw new Error("Investigation PR mismatch");
+  const lineage = latestAttemptLineage(directory, identity.investigationId);
   const preparationPath = join(directory, "prepare.json");
   if (existsSync(preparationPath)) {
     const preparation = read<{ status?: unknown; reason?: unknown }>(
@@ -82,6 +116,7 @@ export async function publishPrWorkflow(
         },
         api,
         authorId,
+        lineage,
       );
     }
     if (preparation.status !== "ready")
@@ -171,5 +206,6 @@ export async function publishPrWorkflow(
     },
     api,
     authorId,
+    lineage,
   );
 }

@@ -1,15 +1,26 @@
 import { createHash } from "node:crypto";
 import {
   closeSync,
+  constants,
   existsSync,
+  fstatSync,
+  fsyncSync,
   mkdirSync,
   openSync,
   readFileSync,
   unlinkSync,
+  writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 import type { MavenOutcome } from "../contracts/index.js";
-import { durableWrite } from "../storage/fs.js";
+import {
+  acquireFlock,
+  durableWrite,
+  isSameRegularFile,
+  SHA1_HEX_PATTERN,
+  SHA256_HEX_PATTERN,
+  syncDirectory,
+} from "../storage/fs.js";
 import { redactSecrets } from "../diagnostics/failure.js";
 import { FINDING_CLASSIFICATIONS, isValidExecutionPair, type Finding } from "../investigation/investigator.js";
 
@@ -46,6 +57,10 @@ export interface BlockedReportInput extends ReportIdentity {
     | "preparation_error";
 }
 type AnyReportInput = ReportInput | BlockedReportInput;
+export interface PublicationLineage {
+  attemptId?: string;
+  omegaRunId?: string;
+}
 export interface CommentApi {
   actor(): Promise<number>;
   current(): Promise<{
@@ -73,8 +88,8 @@ export function renderReport(input: AnyReportInput): string {
     !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(input.repository) ||
     !Number.isSafeInteger(input.number) ||
     input.number < 1 ||
-    !/^[a-f0-9]{40}$/.test(input.baseSha) ||
-    !/^[a-f0-9]{40}$/.test(input.headSha) ||
+    !SHA1_HEX_PATTERN.test(input.baseSha) ||
+    !SHA1_HEX_PATTERN.test(input.headSha) ||
     !/^[a-zA-Z0-9-]{1,100}$/.test(input.investigationId)
   )
     throw new Error("Invalid report identity");
@@ -135,7 +150,7 @@ export function renderReport(input: AnyReportInput): string {
       !/^src\/test\/java\/(?:[A-Za-z_$][\w$]*\/)*[A-Za-z_$][\w$]*\.java$/.test(
         outcome.path,
       ) ||
-      !/^[a-f0-9]{64}$/.test(outcome.sha256) ||
+      !SHA256_HEX_PATTERN.test(outcome.sha256) ||
       !outcomes.has(outcome.base) ||
       !outcomes.has(outcome.candidate) ||
       (outcome.scenarioId !== undefined &&
@@ -245,12 +260,166 @@ export function renderReport(input: AnyReportInput): string {
   ].join("\n");
 }
 
+const PUBLICATION_LOCK_TAG = "tenet-publication-guarded-lock-v1\n";
+
+type PublicationIntent = {
+  marker?: unknown;
+  authorId?: unknown;
+  investigationId?: unknown;
+  digest?: unknown;
+  phase?: unknown;
+  targetId?: unknown;
+  expectedBase?: unknown;
+  expectedHead?: unknown;
+};
+
+type RemoteComment = { id: number; authorId: number; body: string };
+
+function acquirePublicationLock(directory: string): {
+  ownsLock(): boolean;
+  requireLock(): void;
+  release(): void;
+} {
+  const lockPath = join(directory, "publication.lock");
+  // The guard is never unlinked: all new publishers lock the same inode. flock
+  // locks the inherited open file description, which remains held by this
+  // process after the helper exits and is released by the kernel on death.
+  // Old publishers know only publication.lock, so keep that lock as well.
+  const guardPath = join(directory, "publication.guard");
+  let guard: number | undefined;
+  let fd: number | undefined;
+  try {
+    guard = openSync(guardPath, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
+    if (!isSameRegularFile(guard, guardPath)) throw new Error("Publication guard ownership uncertain");
+    acquireFlock(guard, "Publication locked or guard unavailable; manual reconciliation required");
+    if (!isSameRegularFile(guard, guardPath)) throw new Error("Publication guard ownership uncertain");
+    fsyncSync(guard);
+    syncDirectory(directory);
+    if (existsSync(lockPath)) {
+      // A legacy or partially written lock cannot be attributed to this
+      // protocol and must never be reclaimed automatically.
+      const old = openSync(lockPath, constants.O_RDONLY | constants.O_NOFOLLOW);
+      try {
+        if (!isSameRegularFile(old, lockPath) || fstatSync(old).size !== Buffer.byteLength(PUBLICATION_LOCK_TAG) || readFileSync(old, "utf8") !== PUBLICATION_LOCK_TAG)
+          throw new Error("Publication locked; manual reconciliation required");
+        unlinkSync(lockPath);
+      } finally { closeSync(old); }
+    }
+    fd = openSync(lockPath, "wx", 0o600);
+    writeFileSync(fd, PUBLICATION_LOCK_TAG);
+    fsyncSync(fd);
+    syncDirectory(directory);
+  } catch (error) {
+    if (fd !== undefined) closeSync(fd);
+    if (guard !== undefined) closeSync(guard);
+    throw error;
+  }
+  const lockFd = fd;
+  const guardFd = guard;
+  const ownsLock = () => {
+    try {
+      return isSameRegularFile(lockFd, lockPath) && isSameRegularFile(guardFd, guardPath);
+    } catch { return false; }
+  };
+  return {
+    ownsLock,
+    requireLock() {
+      if (!ownsLock()) throw new Error("Publication lock ownership lost; manual reconciliation required");
+    },
+    release() {
+      try {
+        if (ownsLock()) unlinkSync(lockPath);
+      } finally { closeSync(lockFd); closeSync(guardFd); }
+    },
+  };
+}
+
+function readPublicationIntent(
+  intentPath: string,
+  marker: string,
+  authorId: number,
+  input: AnyReportInput,
+): { previous?: PublicationIntent; legacyIntent: boolean } {
+  if (!existsSync(intentPath)) return { legacyIntent: false };
+  const previous = JSON.parse(readFileSync(intentPath, "utf8")) as PublicationIntent;
+  if (
+    !previous ||
+    previous.marker !== marker ||
+    previous.authorId !== authorId ||
+    (previous.investigationId !== undefined && previous.investigationId !== input.investigationId)
+  )
+    throw new Error("Publication identity mismatch");
+  // The old format was written before every remote operation, so it is
+  // indistinguishable from an in-flight write even when a receipt exists.
+  const legacyIntent = previous.phase === undefined && previous.targetId === undefined;
+  if (
+    typeof previous.digest !== "string" ||
+    !SHA256_HEX_PATTERN.test(previous.digest) ||
+    previous.expectedBase !== input.baseSha ||
+    previous.expectedHead !== input.headSha ||
+    (!legacyIntent &&
+      ((previous.phase !== "ready" && previous.phase !== "pending") ||
+        !(previous.targetId === null || (Number.isSafeInteger(previous.targetId) && (previous.targetId as number) > 0))))
+  )
+    throw new Error("Unrecognized publication intent; manual reconciliation required");
+  return { previous, legacyIntent };
+}
+
+function reconcileExistingComment(
+  comments: RemoteComment[],
+  marker: string,
+  authorId: number,
+  previous: PublicationIntent | undefined,
+  legacyIntent: boolean,
+): { existing?: RemoteComment; resolvedPending: boolean } {
+  if (
+    !Array.isArray(comments) ||
+    comments.some(
+      (comment) =>
+        !comment ||
+        !Number.isSafeInteger(comment.id) ||
+        comment.id < 1 ||
+        !Number.isSafeInteger(comment.authorId) ||
+        comment.authorId < 1 ||
+        typeof comment.body !== "string",
+    )
+  )
+    throw new Error("Invalid remote comment state");
+  const matches = comments.filter(
+    (comment) =>
+      comment.authorId === authorId &&
+      comment.body.split("\n", 1)[0] === marker,
+  );
+  if (matches.length > 1)
+    throw new Error("Duplicate report comments require manual reconciliation");
+  const existing = matches[0];
+  if (
+    previous?.phase === "ready" &&
+    previous.targetId !== null &&
+    (!existing ||
+      existing.id !== previous.targetId ||
+      createHash("sha256").update(existing.body).digest("hex") !== previous.digest)
+  )
+    throw new Error("Remote publication state differs from receipt; manual reconciliation required");
+  if (previous?.phase === "pending" || legacyIntent) {
+    if (
+      !existing ||
+      (!legacyIntent && previous?.targetId !== null && existing.id !== previous?.targetId) ||
+      createHash("sha256").update(existing.body).digest("hex") !== previous?.digest
+    )
+      throw new Error("Uncertain publication write; manual reconciliation required");
+    return { existing, resolvedPending: true };
+  }
+  return { existing, resolvedPending: false };
+}
+
 /** Reconcile before every write; interrupted or ambiguous state fails closed. */
 export async function upsertReport(
   directory: string,
   input: AnyReportInput,
   api: CommentApi,
   authorId: number,
+  lineage?: PublicationLineage,
 ): Promise<{ id: number; action: "created" | "updated" | "unchanged" }> {
   if (!Number.isSafeInteger(authorId) || authorId < 1)
     throw new Error("Invalid publication identity");
@@ -258,36 +427,44 @@ export async function upsertReport(
   const marker = body.split("\n", 1)[0]!;
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const intentPath = join(directory, "publication-intent.json");
-  const lockPath = join(directory, "publication.lock");
+  const blockerPath = join(directory, "publication-blocker.json");
   const digest = createHash("sha256").update(body).digest("hex");
-  let fd: number;
-  try {
-    fd = openSync(lockPath, "wx", 0o600);
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === "EEXIST")
-      throw new Error("Publication locked; manual reconciliation required");
-    throw error;
-  }
-  closeSync(fd);
-  try {
-    if (existsSync(intentPath)) {
-      const previous = JSON.parse(readFileSync(intentPath, "utf8")) as {
-        marker?: unknown;
-        authorId?: unknown;
-      };
-      if (previous.marker !== marker || previous.authorId !== authorId)
-        throw new Error("Publication identity mismatch");
-    }
+  const lineageFields = {
+    investigationId: input.investigationId,
+    ...(lineage?.attemptId ? { attemptId: lineage.attemptId } : {}),
+    ...(lineage?.omegaRunId ? { omegaRunId: lineage.omegaRunId } : {}),
+  };
+  const block = (reason: string) => {
+    durableWrite(blockerPath, JSON.stringify({ ...lineageFields, reason, marker, authorId }));
+  };
+  // Lock contenders do not own the directory, so never write publication-blocker.json
+  // before lock acquisition succeeds.
+  const lock = acquirePublicationLock(directory);
+  const saveIntent = (phase: "ready" | "pending", targetDigest: string, targetId: number | null) => {
+    lock.requireLock();
     durableWrite(
       intentPath,
       JSON.stringify({
+        ...lineageFields,
         marker,
         authorId,
-        digest,
+        digest: targetDigest,
         expectedBase: input.baseSha,
         expectedHead: input.headSha,
+        phase,
+        targetId,
       }),
     );
+  };
+  const saveReceipt = (id: number, action: "created" | "updated" | "unchanged") => {
+    durableWrite(
+      join(directory, "publication-receipt.json"),
+      JSON.stringify({ ...lineageFields, id, digest, action }),
+    );
+  };
+  try {
+    lock.requireLock();
+    const { previous, legacyIntent } = readPublicationIntent(intentPath, marker, authorId, input);
     const verify = async () => {
       const current = await api.current();
       if (
@@ -301,24 +478,31 @@ export async function upsertReport(
     if ((await api.actor()) !== authorId)
       throw new Error("Publication author does not match authenticated user");
     await verify();
-    const matches = (await api.comments()).filter(
-      (comment) =>
-        comment.authorId === authorId &&
-        comment.body.split("\n", 1)[0] === marker,
+    lock.requireLock();
+    const comments = await api.comments();
+    lock.requireLock();
+    const { existing, resolvedPending } = reconcileExistingComment(
+      comments,
+      marker,
+      authorId,
+      previous,
+      legacyIntent,
     );
-    if (matches.length > 1)
-      throw new Error(
-        "Duplicate report comments require manual reconciliation",
-      );
-    const existing = matches[0];
+    if (resolvedPending && existing) {
+      saveIntent("ready", previous!.digest as string, existing.id);
+    }
     if (existing && existing.body === body) {
-      durableWrite(
-        join(directory, "publication-receipt.json"),
-        JSON.stringify({ id: existing.id, digest, action: "unchanged" }),
-      );
+      lock.requireLock();
+      saveReceipt(existing.id, "unchanged");
+      saveIntent("ready", digest, existing.id);
+      lock.requireLock();
+      if (existsSync(blockerPath)) unlinkSync(blockerPath);
       return { id: existing.id, action: "unchanged" };
     }
     await verify();
+    lock.requireLock();
+    saveIntent("pending", digest, existing?.id ?? null);
+    lock.requireLock();
     const result = existing
       ? await api.update(existing.id, body)
       : await api.create(body);
@@ -328,13 +512,17 @@ export async function upsertReport(
       (existing && result.id !== existing.id)
     )
       throw new Error("Invalid publication receipt");
+    lock.requireLock();
     const action = existing ? "updated" : "created";
-    durableWrite(
-      join(directory, "publication-receipt.json"),
-      JSON.stringify({ id: result.id, digest, action }),
-    );
+    saveReceipt(result.id, action);
+    saveIntent("ready", digest, result.id);
+    lock.requireLock();
+    if (existsSync(blockerPath)) unlinkSync(blockerPath);
     return { id: result.id, action };
+  } catch (error) {
+    try { block("Publication failed or state is uncertain; inspect operation error and reconcile before retrying"); } catch { /* Preserve the original failure. */ }
+    throw error;
   } finally {
-    unlinkSync(lockPath);
+    lock.release();
   }
 }
