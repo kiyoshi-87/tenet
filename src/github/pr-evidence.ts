@@ -157,6 +157,24 @@ export async function fetchPrEvidence(
 }
 
 /** Read only from GitHub's API; redirects and oversized responses fail closed. */
+const RETRYABLE_NETWORK_CODES = new Set([
+  "UND_ERR_CONNECT_TIMEOUT",
+  "ECONNRESET",
+  "ETIMEDOUT",
+]);
+
+function isRetryableNetworkError(error: unknown): boolean {
+  if (!error || typeof error !== "object") return false;
+  const cause = "cause" in error ? (error as { cause?: unknown }).cause : undefined;
+  const code =
+    cause && typeof cause === "object" && "code" in cause
+      ? (cause as { code?: unknown }).code
+      : "code" in error
+        ? (error as { code?: unknown }).code
+        : undefined;
+  return typeof code === "string" && RETRYABLE_NETWORK_CODES.has(code);
+}
+
 export function githubRead(token?: string): GitHubRead {
   return async (path, accept) => {
     if (
@@ -165,16 +183,26 @@ export function githubRead(token?: string): GitHubRead {
       path.includes("#")
     )
       throw new Error("Invalid GitHub API path");
-    const response = await fetch(`https://api.github.com${path}`, {
-      headers: {
-        Accept: accept,
-        "User-Agent": "tenet-investigator",
-        "X-GitHub-Api-Version": "2022-11-28",
-        ...(token ? { Authorization: `Bearer ${token}` } : {}),
-      },
-      redirect: "error",
-      signal: AbortSignal.timeout(15_000),
-    });
+    let response: Response | undefined;
+    for (let attempt = 1; attempt <= 3; attempt++) {
+      try {
+        response = await fetch(`https://api.github.com${path}`, {
+          headers: {
+            Accept: accept,
+            "User-Agent": "tenet-investigator",
+            "X-GitHub-Api-Version": "2022-11-28",
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+          },
+          redirect: "error",
+          signal: AbortSignal.timeout(15_000),
+        });
+        break;
+      } catch (error) {
+        if (attempt === 3 || !isRetryableNetworkError(error)) throw error;
+        await new Promise((resolve) => setTimeout(resolve, attempt * 500));
+      }
+    }
+    if (!response) throw new Error("GitHub read failed without response");
     const length = Number(response.headers.get("content-length"));
     if (length > maxBodyBytes) throw new Error("GitHub response exceeds limit");
     const reader = response.body?.getReader();
