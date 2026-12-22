@@ -24,7 +24,7 @@ function overlaps(a: string, b: string): boolean {
   );
 }
 
-function materialize(root: string, tests: readonly FrozenTest[]): void {
+export function materializeFrozenTests(root: string, tests: readonly FrozenTest[]): void {
   for (const artifact of tests) {
     const bytes = restoreFrozenTest(artifact);
     const path = join(root, artifact.path);
@@ -55,7 +55,7 @@ function materialize(root: string, tests: readonly FrozenTest[]): void {
   }
 }
 
-function verifyTests(root: string, tests: readonly FrozenTest[]): void {
+export function verifyFrozenTests(root: string, tests: readonly FrozenTest[]): void {
   for (const artifact of tests) {
     const path = join(root, artifact.path);
     let current = root;
@@ -123,15 +123,15 @@ async function runInWorkspaces(options: DifferentialOptions, execute: MavenExecu
     rejectExistingGeneratedReport(base, test.path);
     rejectExistingGeneratedReport(candidate, test.path);
   }
-  materialize(base, options.tests);
-  materialize(candidate, options.tests);
+  materializeFrozenTests(base, options.tests);
+  materializeFrozenTests(candidate, options.tests);
   const settings = {
     image: options.image,
     cache,
     cacheType: options.cacheType,
     timeoutMs: options.timeoutMs,
   };
-  verifyTests(base, options.tests);
+  verifyFrozenTests(base, options.tests);
   const baseResult = await execute({
     ...settings,
     workspace: base,
@@ -144,8 +144,8 @@ async function runInWorkspaces(options: DifferentialOptions, execute: MavenExecu
         }
       : {}),
   });
-  verifyTests(base, options.tests);
-  verifyTests(candidate, options.tests);
+  verifyFrozenTests(base, options.tests);
+  verifyFrozenTests(candidate, options.tests);
   const candidateResult = await execute({
     ...settings,
     workspace: candidate,
@@ -158,7 +158,7 @@ async function runInWorkspaces(options: DifferentialOptions, execute: MavenExecu
         }
       : {}),
   });
-  verifyTests(candidate, options.tests);
+  verifyFrozenTests(candidate, options.tests);
   return { base: baseResult, candidate: candidateResult };
 }
 

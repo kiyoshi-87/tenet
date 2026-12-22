@@ -23,7 +23,7 @@ export interface MavenRun {
 
 export interface ContainerIdentity {
   investigationId: string;
-  role: "base" | "candidate" | "single";
+  role: "base" | "candidate" | "single" | "repaired";
 }
 
 export interface ProcessResult {
