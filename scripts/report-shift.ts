@@ -1,6 +1,7 @@
 import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { collectEnvSecrets, formatFailureSummary, serializeFailure } from "../src/diagnostics/failure.js";
+import { createNullMap, isRecord, isSafeJobKey } from "../src/report/fs-safe.js";
 import { writeShiftReport, type ShiftReportOptions } from "../src/report/shift-report.js";
 
 function parseDirectoryMap(raw: string | undefined, envName: string): Record<string, string> | undefined {
@@ -11,12 +12,15 @@ function parseDirectoryMap(raw: string | undefined, envName: string): Record<str
   } catch {
     throw new Error(`Invalid ${envName}: must be a JSON object mapping job keys to directory paths`);
   }
-  if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+  if (!isRecord(parsed)) {
     throw new Error(`Invalid ${envName}: must be a JSON object mapping job keys to directory paths`);
   }
-  const map: Record<string, string> = {};
+  const map = createNullMap<string>();
   for (const [key, value] of Object.entries(parsed)) {
-    if (typeof value !== "string" || value.trim() === "") {
+    if (!isSafeJobKey(key)) {
+      throw new Error(`Invalid ${envName}: unsafe or forbidden job key "${key.slice(0, 80)}"`);
+    }
+    if (typeof value !== "string" || value.trim() === "" || value.includes("\0")) {
       throw new Error(`Invalid ${envName}: value for "${key}" must be a non-empty directory path`);
     }
     map[key] = resolve(value);

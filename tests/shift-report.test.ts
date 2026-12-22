@@ -1,12 +1,12 @@
 import { strict as assert } from "node:assert";
-import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, symlinkSync, truncateSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { test } from "node:test";
-import { buildShiftReport, writeShiftReport } from "../src/report/shift-report.js";
-import { readShiftReportConfig } from "../scripts/report-shift.js";
 import { execFileSync } from "node:child_process";
-import { resolve } from "node:path";
+import { buildShiftReport, writeShiftReport } from "../src/report/shift-report.js";
+import { codeSpan, formatElapsed, safeText } from "../src/report/render-markdown.js";
+import { readShiftReportConfig } from "../scripts/report-shift.js";
 
 test("empty shift reports null UTC window, zero elapsed runtime, idleOnly warning, and writes 0600 artifacts", () => {
   const dataDirectory = mkdtempSync(join(tmpdir(), "tenet-shift-empty-"));
@@ -290,7 +290,8 @@ test("completed shift surfaces job evidence, human-review items, existing suites
     assert.equal(summary.interrupted, false);
     assert.equal(summary.workers.length, 1);
 
-    const job1 = summary.jobs.find((j) => j.key === job1Key)!;
+    const job1 = summary.jobs.find((j) => j.key === job1Key);
+    assert.ok(job1);
     assert.equal(job1.investigationId, "inv-1");
     assert.equal(job1.attempts.count, 1);
     assert.equal(job1.attempts.resumedCount, 0);
@@ -299,6 +300,7 @@ test("completed shift surfaces job evidence, human-review items, existing suites
     assert.equal(job1.scenarios?.omittedCount, 1);
     assert.equal(job1.existingSuites?.base?.code, 0);
     assert.equal(job1.existingSuites?.candidate?.code, 1);
+    assert.equal(job1.existingSuites?.generatedOutcomesCount, 1);
     assert.equal(job1.collectRemoteChecks?.status, "passed");
     assert.equal(job1.findings?.byClassification.confirmed_regression, 1);
     assert.equal(job1.findings?.byClassification.ambiguous, 1);
@@ -310,9 +312,11 @@ test("completed shift surfaces job evidence, human-review items, existing suites
     assert.equal(job1.repair?.autoMerge, false);
     assert.equal(job1.proposal?.ready, true);
     assert.equal(job1.ciOrGateState, "passed");
+    assert.equal(job1.qualityGateStatus, "passed");
     assert.ok(job1.evidencePaths.includes(patchPath));
 
-    const job2 = summary.jobs.find((j) => j.key === job2Key)!;
+    const job2 = summary.jobs.find((j) => j.key === job2Key);
+    assert.ok(job2);
     assert.equal(job2.proposal?.ready, false);
     assert.equal(job2.ciOrGateState, "pending");
     assert.notEqual(job2.ciOrGateState, "passed");
@@ -383,19 +387,23 @@ test("blocked shift never reports raw, unconfigured, pending, unavailable, or fa
       requiredChecks: ["ci"],
       requiredQualityGate: "sonar",
     });
-    const rawJob = configured.summary.jobs.find((j) => j.key === "job-raw")!;
+    const rawJob = configured.summary.jobs.find((j) => j.key === "job-raw");
+    assert.ok(rawJob);
     assert.equal(rawJob.collectRemoteChecks?.status, "unavailable");
     assert.equal(rawJob.ciOrGateState, "unavailable");
     assert.equal(rawJob.prepare?.status, "blocked");
     assert.equal(rawJob.publication.status, "blocked");
     assert.equal(rawJob.publication.blockerReason, "rate limited");
 
-    const failedJob = configured.summary.jobs.find((j) => j.key === "job-failed")!;
+    const failedJob = configured.summary.jobs.find((j) => j.key === "job-failed");
+    assert.ok(failedJob);
     assert.equal(failedJob.ciOrGateState, "failed");
     assert.equal(failedJob.proposal?.blockerReason, "required gate failed");
 
     const unconfigured = buildShiftReport({ dataDirectory });
-    assert.equal(unconfigured.summary.jobs.find((j) => j.key === "job-raw")!.collectRemoteChecks?.status, "unavailable");
+    const unconfiguredRawJob = unconfigured.summary.jobs.find((j) => j.key === "job-raw");
+    assert.ok(unconfiguredRawJob);
+    assert.equal(unconfiguredRawJob.collectRemoteChecks?.status, "unavailable");
     assert.match(configured.markdown, /Proposal blocker: required gate failed/);
   } finally {
     rmSync(dataDirectory, { recursive: true, force: true });
@@ -436,7 +444,8 @@ test("interrupted and restarted shift detects activeKey, resumed attempts, unclo
     assert.equal(summary.interrupted, true);
     assert.equal(summary.activeKey, "job-int");
     assert.equal(summary.reconciliationError, "container cleanup timed out");
-    const job = summary.jobs[0]!;
+    const job = summary.jobs[0];
+    assert.ok(job);
     assert.equal(job.interrupted, true);
     assert.equal(job.attempts.count, 2);
     assert.equal(job.attempts.resumedCount, 1);
@@ -636,6 +645,422 @@ test("CLI report-shift parses env config, rejects invalid input, and writes repo
     assert.match(output, /Shift report written:/);
     assert.equal(statSync(join(reportDirectory, "shift-summary.json")).mode & 0o777, 0o600);
     assert.equal(statSync(join(reportDirectory, "morning-report.md")).mode & 0o777, 0o600);
+  } finally {
+    rmSync(dataDirectory, { recursive: true, force: true });
+  }
+});
+
+test("parseDirectoryMap returns null-prototype map and rejects forbidden/traversal/invalid keys and values", () => {
+  const baseEnv = { TENET_DATA_DIRECTORY: "/tmp/tenet-data" };
+  const valid = readShiftReportConfig({
+    ...baseEnv,
+    TENET_REPAIR_DIRECTORIES: JSON.stringify({ [HASH_D]: "/tmp/r1", "job_1-ok": "/tmp/r2" }),
+    TENET_PROPOSAL_DIRECTORIES: JSON.stringify({ "pr-1": "/tmp/p1" }),
+  });
+  assert.ok(valid.repairDirectories);
+  assert.ok(valid.proposalDirectories);
+  assert.equal(Object.getPrototypeOf(valid.repairDirectories), null);
+  assert.equal(Object.getPrototypeOf(valid.proposalDirectories), null);
+  assert.equal(valid.repairDirectories[HASH_D], resolve("/tmp/r1"));
+
+  for (const badMap of [
+    '{"__proto__":"/tmp/x"}',
+    '{"constructor":"/tmp/x"}',
+    '{"prototype":"/tmp/x"}',
+    '{"":"/tmp/x"}',
+    '{"../escape":"/tmp/x"}',
+    '{"a/b":"/tmp/x"}',
+    '{"a\\\\b":"/tmp/x"}',
+    '{"..":"/tmp/x"}',
+    '{".":"/tmp/x"}',
+    '{"a..b":"/tmp/x"}',
+    '{"job\\u0000x":"/tmp/x"}',
+    '{"job-1":123}',
+    '{"job-1":"   "}',
+    '{"job-1":"/tmp/bad\\u0000path"}',
+  ]) {
+    assert.throws(
+      () => readShiftReportConfig({ ...baseEnv, TENET_REPAIR_DIRECTORIES: badMap }),
+      /TENET_REPAIR_DIRECTORIES/,
+      `expected rejection for ${badMap}`,
+    );
+  }
+});
+
+test("prototype keys in dynamic JSON maps never pollute Object.prototype or read inherited properties", () => {
+  const dataDirectory = mkdtempSync(join(tmpdir(), "tenet-shift-proto-"));
+  const monitorDir = join(dataDirectory, "monitor");
+  const jobDir = join(monitorDir, "jobs", "job-proto");
+  mkdirSync(jobDir, { recursive: true });
+  try {
+    writeFileSync(
+      join(monitorDir, "monitor-events.jsonl"),
+      [
+        '{"timestamp":"2026-12-22T01:00:00.000Z","type":"__proto__"}',
+        '{"timestamp":"2026-12-22T01:01:00.000Z","type":"constructor"}',
+        '{"timestamp":"2026-12-22T01:02:00.000Z","type":"prototype"}',
+      ].join("\n"),
+    );
+    writeJson(join(monitorDir, "monitor.json"), {
+      version: 1,
+      repository: "owner/repo",
+      events: [],
+      jobs: [{ repository: "owner/repo", number: 1, baseSha: SHA_A, headSha: SHA_B, key: "job-proto", status: "completed" }],
+    });
+    writeFileSync(
+      join(jobDir, "model-usage.jsonl"),
+      '{"stage":"__proto__","usage":{"inputTokens":1,"outputTokens":1,"totalTokens":2},"status":"completed"}\n',
+    );
+    writeJson(join(jobDir, "investigate.json"), {
+      findings: [{ scenarioId: "s1", classification: "constructor", action: "check" }],
+    });
+
+    const { summary } = buildShiftReport({
+      dataDirectory,
+      repairDirectories: Object.create(Object.prototype),
+      proposalDirectories: Object.create(Object.prototype),
+    });
+    assert.equal(Object.hasOwn(summary.events.byType, "__proto__"), false);
+    assert.equal(Object.hasOwn(summary.events.byType, "constructor"), false);
+    assert.equal(Object.hasOwn(summary.events.byType, "prototype"), false);
+    assert.equal(summary.events.byType.unknown, 3);
+    assert.equal(summary.events.unknown, 3);
+    assert.equal(summary.events.activeWork, 0);
+    assert.equal(Object.hasOwn(summary.usage.byStage, "__proto__"), false);
+    const job = summary.jobs[0];
+    assert.ok(job);
+    assert.equal(job.repair, null);
+    assert.equal(job.proposal, null);
+    assert.equal(Object.hasOwn(job.findings?.byClassification ?? {}, "constructor"), false);
+    assert.equal(job.findings?.byClassification.unknown, 1);
+  } finally {
+    rmSync(dataDirectory, { recursive: true, force: true });
+  }
+});
+
+test("unsafe job keys containing traversal, separators, NUL, or forbidden names are rejected with warnings", () => {
+  const dataDirectory = mkdtempSync(join(tmpdir(), "tenet-shift-badkey-"));
+  const monitorDir = join(dataDirectory, "monitor");
+  const jobsDir = join(monitorDir, "jobs");
+  const outsideSecretDir = join(monitorDir, "secret-outside");
+  mkdirSync(join(jobsDir, "bad name"), { recursive: true });
+  mkdirSync(join(jobsDir, "a..b"), { recursive: true });
+  mkdirSync(outsideSecretDir, { recursive: true });
+  try {
+    writeJson(join(outsideSecretDir, "identity.json"), { investigationId: "SHOULD_NOT_ESCAPE" });
+    writeJson(join(monitorDir, "monitor.json"), {
+      version: 1,
+      repository: "owner/repo",
+      events: [],
+      jobs: [
+        { key: "../secret-outside", status: "completed" },
+        { key: "nested/key", status: "completed" },
+        { key: "win\\key", status: "completed" },
+        { key: "..", status: "completed" },
+        { key: ".", status: "completed" },
+        { key: "bad\0key", status: "completed" },
+        { key: "__proto__", status: "completed" },
+        { key: HASH_D, status: "completed" },
+      ],
+    });
+    const { summary } = buildShiftReport({ dataDirectory });
+    assert.deepEqual(summary.jobs.map((j) => j.key), [HASH_D]);
+    assert.ok(!JSON.stringify(summary).includes("SHOULD_NOT_ESCAPE"));
+    assert.ok(summary.warnings.filter((w) => /unsafe job/i.test(w)).length >= 8);
+  } finally {
+    rmSync(dataDirectory, { recursive: true, force: true });
+  }
+});
+
+test("blocked proposal forces ready=false and never evaluates ciOrGateState to passed even via collectRemoteChecks fallback", () => {
+  const dataDirectory = mkdtempSync(join(tmpdir(), "tenet-shift-propblock-"));
+  const jobsDir = join(dataDirectory, "monitor", "jobs");
+  const jobStaleReceipt = join(jobsDir, "job-stale");
+  const jobBlockerOnly = join(jobsDir, "job-blocker-only");
+  mkdirSync(join(jobStaleReceipt, "proposal"), { recursive: true });
+  mkdirSync(join(jobBlockerOnly, "proposal"), { recursive: true });
+  try {
+    const passingCollect = {
+      repository: "owner/repo",
+      number: 1,
+      baseSha: SHA_A,
+      headSha: SHA_B,
+      checks: { available: true, items: [{ name: "ci", status: "completed", conclusion: "success" }] },
+      commitStatus: { available: true, items: [{ context: "sonar", state: "success" }] },
+    };
+    writeJson(join(jobStaleReceipt, "collect.json"), passingCollect);
+    writeJson(join(jobStaleReceipt, "proposal", "proposal-receipt.json"), {
+      proposalBranch: "tenet/proposal/pr-1",
+      commitSha: SHA_C,
+      url: "https://github.com/owner/repo/tree/tenet/proposal/pr-1",
+      action: "created",
+      remoteChecks: {
+        status: "passed",
+        qualityGateStatus: "passed",
+        missingChecks: [],
+        failedChecks: [],
+        pendingChecks: [],
+        reasons: [],
+      },
+      ready: true,
+      commentLinked: true,
+    });
+    writeJson(join(jobStaleReceipt, "proposal", "proposal-blocker.json"), {
+      proposalBranch: "tenet/proposal/pr-1",
+      reason: "gate regressed after receipt",
+    });
+
+    writeJson(join(jobBlockerOnly, "collect.json"), passingCollect);
+    writeJson(join(jobBlockerOnly, "proposal", "proposal-blocker.json"), {
+      proposalBranch: "tenet/proposal/pr-2",
+    });
+
+    const { summary } = buildShiftReport({
+      dataDirectory,
+      requiredChecks: ["ci"],
+      requiredQualityGate: "sonar",
+    });
+    const stale = summary.jobs.find((j) => j.key === "job-stale");
+    assert.ok(stale);
+    assert.equal(stale.proposal?.ready, false);
+    assert.notEqual(stale.ciOrGateState, "passed");
+    assert.equal(stale.proposal?.blockerReason, "gate regressed after receipt");
+
+    const blockerOnly = summary.jobs.find((j) => j.key === "job-blocker-only");
+    assert.ok(blockerOnly);
+    assert.equal(blockerOnly.collectRemoteChecks?.status, "passed");
+    assert.equal(blockerOnly.proposal?.ready, false);
+    assert.notEqual(blockerOnly.ciOrGateState, "passed");
+    assert.ok(blockerOnly.proposal?.blockerReason);
+  } finally {
+    rmSync(dataDirectory, { recursive: true, force: true });
+  }
+});
+
+test("detects interruption from unclosed event work, unresolved reconciliation failure, and missing/corrupt monitor.json with events", () => {
+  const mkMonitor = (monitorContent: string | null, events: unknown[]) => {
+    const dir = mkdtempSync(join(tmpdir(), "tenet-shift-evint-"));
+    const mon = join(dir, "monitor");
+    mkdirSync(mon, { recursive: true });
+    if (monitorContent !== null) {
+      writeFileSync(join(mon, "monitor.json"), monitorContent);
+    }
+    writeFileSync(join(mon, "monitor-events.jsonl"), events.map((e) => JSON.stringify(e)).join("\n"));
+    return dir;
+  };
+  const cleanMonitor = JSON.stringify({ version: 1, repository: "owner/repo", jobs: [], events: [] });
+  const unclosedDir = mkMonitor(cleanMonitor, [
+    { timestamp: "2026-12-22T01:00:00.000Z", type: "investigation_started", key: "job-x" },
+  ]);
+  const reconFailDir = mkMonitor(cleanMonitor, [
+    { timestamp: "2026-12-22T01:00:00.000Z", type: "reconciliation_failed", key: "job-y", reason: "timeout" },
+  ]);
+  const reconResolvedDir = mkMonitor(cleanMonitor, [
+    { timestamp: "2026-12-22T01:00:00.000Z", type: "reconciliation_failed", key: "job-y", reason: "timeout" },
+    { timestamp: "2026-12-22T01:05:00.000Z", type: "publication_reconciled", key: "job-y" },
+  ]);
+  const missingStateDir = mkMonitor(null, [
+    { timestamp: "2026-12-22T01:00:00.000Z", type: "poll" },
+  ]);
+  const corruptStateDir = mkMonitor("{not-valid-json", [
+    { timestamp: "2026-12-22T01:00:00.000Z", type: "poll" },
+  ]);
+  try {
+    assert.equal(buildShiftReport({ dataDirectory: unclosedDir }).summary.interrupted, true);
+    assert.equal(buildShiftReport({ dataDirectory: reconFailDir }).summary.interrupted, true);
+    assert.equal(buildShiftReport({ dataDirectory: reconResolvedDir }).summary.interrupted, false);
+    const missing = buildShiftReport({ dataDirectory: missingStateDir });
+    assert.equal(missing.summary.interrupted, true);
+    assert.ok(missing.summary.warnings.some((w) => /monitor\.json/i.test(w)));
+    assert.equal(buildShiftReport({ dataDirectory: corruptStateDir }).summary.interrupted, true);
+  } finally {
+    rmSync(unclosedDir, { recursive: true, force: true });
+    rmSync(reconFailDir, { recursive: true, force: true });
+    rmSync(reconResolvedDir, { recursive: true, force: true });
+    rmSync(missingStateDir, { recursive: true, force: true });
+    rmSync(corruptStateDir, { recursive: true, force: true });
+  }
+});
+
+test("unknown event types do not inflate activeWork and oversized monitor-events.jsonl marks logTruncated and idleOnly=false", () => {
+  const unknownDir = mkdtempSync(join(tmpdir(), "tenet-shift-unk-"));
+  const oversizedDir = mkdtempSync(join(tmpdir(), "tenet-shift-big-"));
+  try {
+    mkdirSync(join(unknownDir, "monitor"), { recursive: true });
+    writeFileSync(
+      join(unknownDir, "monitor", "monitor-events.jsonl"),
+      [
+        JSON.stringify({ timestamp: "2026-12-22T01:00:00.000Z", type: "poll" }),
+        JSON.stringify({ timestamp: "2026-12-22T01:01:00.000Z", type: "custom_heartbeat" }),
+        JSON.stringify({ timestamp: "2026-12-22T01:02:00.000Z" }),
+      ].join("\n"),
+    );
+    const unk = buildShiftReport({ dataDirectory: unknownDir });
+    assert.equal(unk.summary.events.total, 3);
+    assert.equal(unk.summary.events.polling, 1);
+    assert.equal(unk.summary.events.activeWork, 0);
+    assert.equal(unk.summary.events.unknown, 2);
+    assert.equal(unk.summary.events.logTruncated, false);
+
+    mkdirSync(join(oversizedDir, "monitor"), { recursive: true });
+    const bigLog = join(oversizedDir, "monitor", "monitor-events.jsonl");
+    writeFileSync(bigLog, "");
+    truncateSync(bigLog, 64 * 1024 * 1024 + 1);
+    const big = buildShiftReport({ dataDirectory: oversizedDir });
+    assert.equal(big.summary.events.logTruncated, true);
+    assert.equal(big.summary.idleOnly, false);
+    assert.ok(big.summary.warnings.some((w) => /oversized/i.test(w)));
+    assert.match(big.markdown, /truncated|oversized/i);
+    assert.doesNotMatch(big.markdown, /idleOnly: true/);
+  } finally {
+    rmSync(unknownDir, { recursive: true, force: true });
+    rmSync(oversizedDir, { recursive: true, force: true });
+  }
+});
+
+test("mixed estimated and unknown cost reports partial; all estimated reports estimated", () => {
+  const mkCase = (entries: unknown[]) => {
+    const dir = mkdtempSync(join(tmpdir(), "tenet-shift-est-"));
+    const jobDir = join(dir, "monitor", "jobs", "job-e");
+    mkdirSync(jobDir, { recursive: true });
+    writeFileSync(join(jobDir, "model-usage.jsonl"), entries.map((e) => JSON.stringify(e)).join("\n"));
+    return dir;
+  };
+  const mixedDir = mkCase([
+    { model: "m1", usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 }, estimatedCostUsd: 0.05, status: "completed" },
+    { model: "m1", usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 }, estimatedCostUsd: null, status: "completed" },
+  ]);
+  const allEstDir = mkCase([
+    { model: "m1", usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 }, estimatedCostUsd: 0.05, status: "completed" },
+    { model: "m1", usage: { inputTokens: 10, outputTokens: 5, totalTokens: 15 }, estimatedCostUsd: 0.02, status: "completed" },
+  ]);
+  try {
+    const mixed = buildShiftReport({ dataDirectory: mixedDir }).summary.usage;
+    assert.equal(mixed.costStatus, "partial");
+    assert.equal(mixed.estimatedCostUsd, 0.05);
+
+    const allEst = buildShiftReport({ dataDirectory: allEstDir }).summary.usage;
+    assert.equal(allEst.costStatus, "estimated");
+    assert.equal(allEst.estimatedCostUsd, 0.07);
+  } finally {
+    rmSync(mixedDir, { recursive: true, force: true });
+    rmSync(allEstDir, { recursive: true, force: true });
+  }
+});
+
+test("redaction preserves object keys and avoids 16 KiB truncation on long values", () => {
+  const dataDirectory = mkdtempSync(join(tmpdir(), "tenet-shift-redact-"));
+  const monitorDir = join(dataDirectory, "monitor");
+  const jobDir = join(monitorDir, "jobs", "job-r");
+  mkdirSync(jobDir, { recursive: true });
+  const fakeToken = "sk-or-v1-1234567890abcdefghij";
+  const longReason = `prefix-${"a".repeat(20_000)}-END_MARKER`;
+  try {
+    writeJson(join(monitorDir, "monitor.json"), {
+      version: 1,
+      repository: "owner/repo",
+      events: [],
+      jobs: [{ repository: "owner/repo", number: 1, baseSha: SHA_A, headSha: SHA_B, key: "job-r", status: "blocked", reason: longReason }],
+    });
+    writeJson(join(jobDir, "investigate.json"), {
+      findings: [{ scenarioId: "s1", classification: `tag-${fakeToken}`, action: "review" }],
+    });
+    const { summary } = buildShiftReport({ dataDirectory });
+    const job = summary.jobs[0];
+    assert.ok(job);
+    assert.ok(job.reason?.includes("END_MARKER"), "long reason should not be truncated at 16 KiB");
+    assert.ok(Object.hasOwn(job.findings?.byClassification ?? {}, `tag-${fakeToken}`), "object keys must not be mutated");
+  } finally {
+    rmSync(dataDirectory, { recursive: true, force: true });
+  }
+});
+
+test("markdown helpers escape code spans and plain text properly and render full PRD F10 fields and elapsed duration", () => {
+  assert.equal(codeSpan("job_1"), "`job_1`");
+  assert.equal(codeSpan("a`b"), "``a`b``");
+  assert.equal(codeSpan("`edge`"), "`` `edge` ``");
+  assert.equal(codeSpan("line1\nline2"), "`line1 line2`");
+  assert.equal(safeText("~~strike~~"), "\\~\\~strike\\~\\~");
+  assert.equal(formatElapsed(8_100_000), "2h 15m 0s (8100000 ms)");
+  assert.equal(formatElapsed(0), "0s (0 ms)");
+
+  const dataDirectory = mkdtempSync(join(tmpdir(), "tenet-shift-f10-"));
+  const monitorDir = join(dataDirectory, "monitor");
+  const jobDir = join(monitorDir, "jobs", "job_f10");
+  mkdirSync(join(jobDir, "repair"), { recursive: true });
+  mkdirSync(join(jobDir, "proposal"), { recursive: true });
+  try {
+    writeFileSync(
+      join(monitorDir, "monitor-events.jsonl"),
+      [
+        JSON.stringify({ timestamp: "2026-12-22T01:00:00.000Z", type: "poll" }),
+        JSON.stringify({ timestamp: "2026-12-22T03:15:00.000Z", type: "poll" }),
+      ].join("\n"),
+    );
+    writeJson(join(monitorDir, "monitor.json"), {
+      version: 1,
+      repository: "owner/repo",
+      events: [],
+      jobs: [
+        {
+          repository: "owner/repo",
+          number: 10,
+          baseSha: SHA_A,
+          headSha: SHA_B,
+          key: "job_f10",
+          status: "superseded",
+          blockedReport: "base_unavailable",
+          publicationReason: "rate_limit_deferred",
+          publicationOutcome: "blocked",
+          supersededFrom: "running",
+        },
+      ],
+    });
+    writeJson(join(jobDir, "execute.json"), {
+      suites: { base: { code: 0, timedOut: false }, candidate: { code: 0, timedOut: false } },
+      generated: { outcomes: [{ path: "A.java" }, { path: "B.java" }] },
+    });
+    writeJson(join(jobDir, "repair", "repair-summary.json"), {
+      status: "verified_locally",
+      localVerification: "passed",
+      winningAttempt: 2,
+      attempts: [{ attempt: 1 }, { attempt: 2 }],
+      patchSha256: HASH_D,
+    });
+    writeJson(join(jobDir, "proposal", "proposal-receipt.json"), {
+      proposalBranch: "tenet/proposal/pr-10",
+      commitSha: SHA_C,
+      url: "https://github.com/owner/repo/tree/tenet/proposal/pr-10",
+      action: "updated",
+      remoteChecks: {
+        status: "failed",
+        qualityGateStatus: "pending",
+        missingChecks: [],
+        failedChecks: ["ci"],
+        pendingChecks: ["sonar"],
+        reasons: ["ci failed"],
+      },
+      ready: false,
+      commentLinked: false,
+      commentId: 77,
+      commentError: "403 forbidden",
+    });
+
+    const { markdown } = buildShiftReport({ dataDirectory });
+    assert.match(markdown, /2h 15m 0s \(8100000 ms\)/);
+    assert.match(markdown, /`job_f10`/);
+    assert.match(markdown, /base_unavailable/);
+    assert.match(markdown, /Publication reason: rate\\_limit\\_deferred/);
+    assert.match(markdown, /Publication outcome: \*\*blocked\*\*/);
+    assert.match(markdown, /Superseded from: \*\*running\*\*/);
+    assert.match(markdown, /generated outcomes: 2/);
+    assert.match(markdown, /winning attempt: 2/);
+    assert.ok(markdown.includes(HASH_D));
+    assert.ok(markdown.includes("https://github.com/owner/repo/tree/tenet/proposal/pr-10"));
+    assert.ok(markdown.includes(SHA_C));
+    assert.match(markdown, /comment #77/);
+    assert.match(markdown, /403 forbidden/);
+    assert.match(markdown, /Quality gate state: \*\*pending\*\*/);
   } finally {
     rmSync(dataDirectory, { recursive: true, force: true });
   }
