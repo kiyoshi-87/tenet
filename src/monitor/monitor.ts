@@ -8,7 +8,7 @@ import { stablePrKey } from "../workflow/stable-pr-workflow.js";
 export class UncertainWorkError extends Error {}
 
 export type Revision = { number: number; baseSha: string; headSha: string; draft: boolean };
-export type Job = { repository: string; number: number; baseSha: string; headSha: string; key: string; status: "queued" | "running" | "publishing" | "completed" | "blocked" | "superseded"; reason?: string; publicationOutcome?: "completed" | "blocked"; publicationReconciliation?: boolean; supersededFrom?: "queued" | "running" | "publishing" };
+export type Job = { repository: string; number: number; baseSha: string; headSha: string; key: string; status: "queued" | "running" | "ready_to_publish" | "publishing" | "completed" | "blocked" | "superseded"; reason?: string; publicationReason?: string; publicationOutcome?: "completed" | "blocked"; publicationReconciliation?: boolean; supersededFrom?: "queued" | "running" | "ready_to_publish" | "publishing" };
 type Event = { timestamp: string; type: string; key?: string; reason?: string; outcome?: string; revisions?: Revision[]; counts?: { discovered: number; eligible: number; draft: number }; transitions?: Array<{ key: string; from: string | null; to: string }> };
 type State = { version: 1; repository: string; jobs: Job[]; events: Event[]; activeKey?: string; reconciliationError?: string };
 export type MonitorOptions = {
@@ -18,6 +18,8 @@ export type MonitorOptions = {
   list(): Promise<Revision[]>;
   timeoutMs?: number;
   investigate(job: Job, resume: boolean, signal: AbortSignal): Promise<{ status: "completed" | "blocked"; reason?: string; publishable?: boolean }>;
+  /** Persist a pre-start marker before the monitor records an active worker. */
+  prepareInvestigation?(job: Job): void;
   publish?(job: Job): Promise<void>;
   reconcilePublication?(job: Job): Promise<void>;
   /** Must establish that all work left by a prior process has stopped. */
@@ -45,7 +47,7 @@ export function createMonitor(options: MonitorOptions) {
     const keys = new Set<string>();
     for (const job of state.jobs) {
       try {
-        if (!job || job.repository?.toLowerCase() !== state.repository.toLowerCase() || stablePrKey(job) !== job.key || keys.has(job.key) || !["queued", "running", "publishing", "completed", "blocked", "superseded"].includes(job.status) || (job.supersededFrom !== undefined && !["queued", "running", "publishing"].includes(job.supersededFrom)) || (job.publicationOutcome !== undefined && !["completed", "blocked"].includes(job.publicationOutcome)) || (job.publicationReconciliation !== undefined && typeof job.publicationReconciliation !== "boolean")) throw new Error();
+        if (!job || job.repository?.toLowerCase() !== state.repository.toLowerCase() || stablePrKey(job) !== job.key || keys.has(job.key) || !["queued", "running", "ready_to_publish", "publishing", "completed", "blocked", "superseded"].includes(job.status) || (job.supersededFrom !== undefined && !["queued", "running", "ready_to_publish", "publishing"].includes(job.supersededFrom)) || (job.publicationOutcome !== undefined && !["completed", "blocked"].includes(job.publicationOutcome)) || (job.publicationReason !== undefined && typeof job.publicationReason !== "string") || (job.publicationReconciliation !== undefined && typeof job.publicationReconciliation !== "boolean")) throw new Error();
       } catch { throw new Error("Invalid monitor state job"); }
       keys.add(job.key);
     }
@@ -67,6 +69,8 @@ export function createMonitor(options: MonitorOptions) {
   let recoveryNeeded = !!state.activeKey;
   let recoveryFailed = false;
   const attemptedPublications = new Set<string>();
+  const awaitingFreshPoll = new Set<string>();
+  let lastEligibleKeys: Set<string> | undefined;
   let polling: Promise<void> | undefined;
   const poll = async () => {
     if (closed) throw new Error("Monitor is closed");
@@ -85,15 +89,18 @@ export function createMonitor(options: MonitorOptions) {
         keys.add(key);
         const existing = state.jobs.find(j => j.key === key);
         if (!existing) state.jobs.push({ repository: options.repository, number: revision.number, baseSha: revision.baseSha, headSha: revision.headSha, key, status: "queued" });
-        else if (existing.status === "superseded" && (existing.supersededFrom === "queued" || existing.supersededFrom === "running")) {
-          existing.status = state.activeKey === key ? "running" : "queued";
+        else if (existing.status === "superseded" && (existing.supersededFrom === "queued" || existing.supersededFrom === "running" || existing.supersededFrom === "ready_to_publish" || existing.supersededFrom === "publishing")) {
+          existing.status = existing.supersededFrom === "ready_to_publish" || existing.supersededFrom === "publishing" ? "ready_to_publish" : state.activeKey === key ? "running" : "queued";
+          if (existing.status === "ready_to_publish") existing.reason = existing.publicationReason;
           delete existing.supersededFrom;
         }
       }
-      for (const job of state.jobs) if ((job.status === "queued" || job.status === "running" || job.status === "publishing") && !keys.has(job.key)) {
+      for (const job of state.jobs) if ((job.status === "queued" || job.status === "running" || job.status === "ready_to_publish" || job.status === "publishing") && !keys.has(job.key)) {
         if (job.status === "publishing") { job.status = "blocked"; job.publicationReconciliation = true; attemptedPublications.delete(job.key); job.reason = "Stale publication requires reconciliation"; }
         else { job.supersededFrom = job.status; job.status = "superseded"; }
       }
+      lastEligibleKeys = keys;
+      awaitingFreshPoll.clear();
       const transitions = state.jobs.filter(job => before.get(job.key) !== job.status).map(job => ({ key: job.key, from: before.get(job.key) ?? null, to: job.status }));
       event("poll", undefined, undefined, { revisions: revisions.map(({ number, baseSha, headSha, draft }) => ({ number, baseSha, headSha, draft })), counts: { discovered: revisions.length, eligible: eligible.length, draft: revisions.length - eligible.length }, transitions }); save();
     })();
@@ -121,15 +128,27 @@ export function createMonitor(options: MonitorOptions) {
         const stale = state.jobs.find(j => j.publicationReconciliation && !attemptedPublications.has(j.key));
         if (stale && options.reconcilePublication) {
           attemptedPublications.add(stale.key);
-          try { await options.reconcilePublication({ ...stale }); stale.status = "superseded"; stale.supersededFrom = "publishing"; delete stale.publicationReconciliation; delete stale.reason; event("publication_reconciled", stale.key); }
+          try {
+            await options.reconcilePublication({ ...stale });
+            guard.assertOwned(); coordination?.assertOwned();
+            stale.status = lastEligibleKeys?.has(stale.key) ? "ready_to_publish" : "superseded";
+            if (stale.status === "superseded") stale.supersededFrom = "publishing";
+            else delete stale.supersededFrom;
+            delete stale.publicationReconciliation; stale.reason = stale.publicationReason;
+            attemptedPublications.delete(stale.key); event("publication_reconciled", stale.key);
+          }
           catch (error) { stale.reason = redactSecrets(error instanceof Error ? error.message : "Publication reconciliation failed"); event("reconciliation_failed", stale.key, stale.reason); }
           save(); return;
         }
-        const job = state.jobs.find(j => j.status === "running" || (j.status === "publishing" && !attemptedPublications.has(j.key))) ?? state.jobs.find(j => j.status === "queued");
+        const job = state.jobs.find(j => j.status === "running" || (j.status === "ready_to_publish" && !awaitingFreshPoll.has(j.key)) || (j.status === "publishing" && !attemptedPublications.has(j.key) && !awaitingFreshPoll.has(j.key))) ?? state.jobs.find(j => j.status === "queued");
         if (!job) return;
         const resume = job.status === "running";
-        const publishing = job.status === "publishing";
+        const publishing = job.status === "publishing" || job.status === "ready_to_publish";
         if (publishing && !options.publish) { job.status = "blocked"; job.reason = "Publication requires reconciliation"; save(); return; }
+        if (!publishing && options.prepareInvestigation) {
+          try { coordination?.assertOwned(); guard.assertOwned(); options.prepareInvestigation({ ...job }); }
+          catch (error) { job.status = "blocked"; job.reason = redactSecrets(error instanceof Error ? error.message : "Worker preparation failed"); event("investigation_finished", job.key, job.reason, { outcome: job.status }); save(); return; }
+        }
         const startStatus = job.status;
         let terminalFrom: Job["status"] | undefined;
         if (!publishing) { job.status = "running"; state.activeKey = job.key; } event("investigation_started", job.key, undefined, { transitions: [{ key: job.key, from: startStatus, to: job.status }] }); save();
@@ -142,11 +161,17 @@ export function createMonitor(options: MonitorOptions) {
           } finally { if (timer) clearTimeout(timer); }
           if (controller.signal.aborted) result = { status: "blocked", reason: "Investigation timeout reached" };
           guard.assertOwned();
-          if (!publishing) { delete state.activeKey; save(); }
+          if (!publishing) {
+            delete state.activeKey;
+            if ((job as Job).status === "running" && !controller.signal.aborted && options.publish && (result.status === "completed" || result.publishable === true)) {
+              job.status = "ready_to_publish"; job.publicationOutcome = result.status; job.reason = result.reason && redactSecrets(result.reason); job.publicationReason = job.reason;
+            }
+            save();
+          }
           if ((job as Job).status !== "superseded" && !controller.signal.aborted && options.publish && (publishing || result.status === "completed" || result.publishable === true)) {
             // A fresh complete snapshot is required before every publication attempt.
-            await poll();
-            if ((job as Job).status === "running" || (job as Job).status === "publishing") {
+            try { await poll(); } catch (error) { awaitingFreshPoll.add(job.key); throw error; }
+            if ((job as Job).status === "ready_to_publish" || (job as Job).status === "publishing") {
               const from = job.status;
               job.status = "publishing"; job.publicationOutcome = result.status; job.reason = result.reason && redactSecrets(result.reason); attemptedPublications.add(job.key);
               event("publication_started", job.key, undefined, { transitions: [{ key: job.key, from, to: job.status }] }); save();
@@ -169,12 +194,12 @@ export function createMonitor(options: MonitorOptions) {
               event("reconciliation_failed", job.key, state.reconciliationError); save(); return;
             }
           }
-          if ((job as Job).status !== "superseded" && (job as Job).status !== "blocked") { if ((job as Job).status !== "publishing") { terminalFrom = job.status; job.status = "blocked"; } job.reason = redactSecrets(error instanceof Error ? error.message : "Investigation failed"); }
+          if ((job as Job).status !== "superseded" && (job as Job).status !== "blocked") { if ((job as Job).status !== "publishing" && (job as Job).status !== "ready_to_publish") { terminalFrom = job.status; job.status = "blocked"; } if (!awaitingFreshPoll.has(job.key)) job.reason = redactSecrets(error instanceof Error ? error.message : "Investigation failed"); }
         }
         delete state.activeKey; event("investigation_finished", job.key, job.reason, { outcome: job.status, ...(terminalFrom ? { transitions: [{ key: job.key, from: terminalFrom, to: job.status }] } : {}) }); save();
       } finally { working = false; }
     },
-    hasWork() { return !recoveryFailed && (recoveryNeeded || state.jobs.some(j => j.status === "queued" || j.status === "running" || (j.status === "publishing" && !attemptedPublications.has(j.key)) || (!!options.reconcilePublication && j.publicationReconciliation && !attemptedPublications.has(j.key)))); },
+    hasWork() { return !recoveryFailed && (recoveryNeeded || state.jobs.some(j => j.status === "queued" || j.status === "running" || (j.status === "ready_to_publish" && !awaitingFreshPoll.has(j.key)) || (j.status === "publishing" && !attemptedPublications.has(j.key) && !awaitingFreshPoll.has(j.key)) || (!!options.reconcilePublication && j.publicationReconciliation && !attemptedPublications.has(j.key)))); },
     snapshot() { return structuredClone(state); },
     close() { if (working || polling) throw new Error("Monitor work is still running"); if (!closed) { closed = true; try { guard.release(); } finally { coordination?.release(); } } },
   };

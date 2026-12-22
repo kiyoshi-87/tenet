@@ -6,7 +6,7 @@ import { publishPrWorkflow } from "../src/workflow/publish-pr.js";
 import { githubRead } from "../src/github/pr-evidence.js";
 import { listOpenPullRequests } from "../src/monitor/github.js";
 import { createMonitor, runMonitor } from "../src/monitor/monitor.js";
-import { reconcileInvestigationProcess, runInvestigationProcess } from "../src/monitor/subprocess.js";
+import { prepareInvestigationProcess, reconcileInvestigationProcess, runInvestigationProcess } from "../src/monitor/subprocess.js";
 import { readInvestigationConfig } from "./investigate-pr.js";
 import { collectEnvSecrets, formatFailureSummary, serializeFailure } from "../src/diagnostics/failure.js";
 
@@ -32,6 +32,7 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<void> 
   const monitor = createMonitor({
     directory: monitorDirectory, coordinationDirectory: data, repository: config.input.repository, timeoutMs: timeout,
     list: () => listOpenPullRequests(config.input.repository, read),
+    prepareInvestigation: job => prepareInvestigationProcess(join(workers, `${job.key}.json`), job.key),
     investigate: (job, _resume, signal) => {
       const directory = join(jobs, job.key);
       const childEnv = { ...env, TENET_PR_NUMBER: String(job.number), TENET_INVESTIGATION_DIRECTORY: directory, TENET_EXPECTED_BASE_SHA: job.baseSha, TENET_EXPECTED_HEAD_SHA: job.headSha };

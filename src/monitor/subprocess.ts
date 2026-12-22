@@ -11,6 +11,9 @@ import { UncertainWorkError } from "./monitor.js";
 import { verifyStageArtifact } from "../workflow/pr-workflow.js";
 
 type Record = { version: 1; key: string; pid: number; start: string; boot: string };
+export function prepareInvestigationProcess(recordPath: string, key: string): void {
+  durableWrite(recordPath, JSON.stringify({ version: 2, key, phase: "prestart" }));
+}
 function proc(pid: number): { group: number; start: string; state: string } | undefined {
   let text: string;
   try { text = readFileSync(`/proc/${pid}/stat`, "utf8"); }
@@ -33,8 +36,11 @@ function members(group: number): number[] {
 
 /** Stop only the recorded process group, then reconcile containers tied to its durable investigation ID. */
 export async function reconcileInvestigationProcess(recordPath: string, key: string, jobDirectory: string, execute?: CommandExecutor): Promise<void> {
-  let record: Record;
-  try { record = JSON.parse(readFileSync(recordPath, "utf8")) as Record; } catch { throw new Error("Worker identity missing or invalid; manual reconciliation required"); }
+  let record: Record | { version: 2; key: string; phase: "prestart" };
+  try { record = JSON.parse(readFileSync(recordPath, "utf8")) as typeof record; }
+  catch { throw new Error("Worker identity missing or invalid; manual reconciliation required"); }
+  if (record.version === 2 && record.key === key && record.phase === "prestart") return;
+  if (record.version !== 1) throw new Error("Invalid worker identity");
   if (record.version !== 1 || record.key !== key || !Number.isSafeInteger(record.pid) || record.pid < 2 || !/^\d+$/.test(record.start) || !/^[a-f0-9-]{36}$/.test(record.boot)) throw new Error("Invalid worker identity");
   if (record.boot === bootId()) {
     const leader = proc(record.pid);

@@ -7,6 +7,62 @@ import { createMonitor } from "../src/monitor/monitor.js";
 
 const a = "a".repeat(40), b = "b".repeat(40);
 
+test("a transient freshness polling failure retries publication after restart without reinvestigation", async () => {
+  const directory = mkdtempSync(join(tmpdir(), "tenet-monitor-"));
+  let polls = 0, investigations = 0, publications = 0;
+  try {
+    const options = { directory, repository: "owner/repo", list: async () => {
+      if (++polls === 2) throw new Error("temporary outage");
+      return [{ number: 1, baseSha: a, headSha: b, draft: false }];
+    }, investigate: async () => { investigations++; return { status: "completed" as const }; }, publish: async () => { publications++; } };
+    let monitor = createMonitor(options);
+    await monitor.poll(); await monitor.work();
+    assert.equal(publications, 0);
+    assert.equal(monitor.hasWork(), false);
+    monitor.close();
+    monitor = createMonitor(options);
+    await monitor.poll(); await monitor.work();
+    assert.equal(monitor.snapshot().jobs[0]?.status, "completed");
+    assert.equal(investigations, 1);
+    assert.equal(publications, 1);
+    monitor.close();
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("missing or malformed worker records with investigation evidence remain ambiguous", async () => {
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const { reconcileInvestigationProcess } = await import("../src/monitor/subprocess.js");
+  const directory = mkdtempSync(join(tmpdir(), "tenet-monitor-"));
+  try {
+    const jobDir = join(directory, "job"), record = join(directory, "worker.json");
+    mkdirSync(jobDir); writeFileSync(join(jobDir, "evidence"), "existing");
+    await assert.rejects(reconcileInvestigationProcess(record, "key", jobDir), /identity missing or invalid/);
+    writeFileSync(record, "{");
+    await assert.rejects(reconcileInvestigationProcess(record, "key", jobDir), /identity missing or invalid/);
+    writeFileSync(record, JSON.stringify({ version: 2, key: "different", phase: "prestart" }));
+    await assert.rejects(reconcileInvestigationProcess(record, "key", jobDir), /invalid worker identity/i);
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("restart recovers an explicitly prepared pre-start crash with earlier investigation evidence", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const { reconcileInvestigationProcess } = await import("../src/monitor/subprocess.js");
+  const directory = mkdtempSync(join(tmpdir(), "tenet-monitor-"));
+  try {
+    const child = spawnSync(process.execPath, [fileURLToPath(new URL("./helpers/monitor-prestart-crash-child.js", import.meta.url)), directory]);
+    assert.equal(child.status, 77);
+    let investigations = 0;
+    const monitor = createMonitor({ directory, repository: "owner/repo", list: async () => [{ number: 1, baseSha: a, headSha: b, draft: false }],
+      reconcile: job => reconcileInvestigationProcess(join(directory, `${job.key}.worker.json`), job.key, join(directory, "job")),
+      investigate: async () => { investigations++; return { status: "completed" }; } });
+    await monitor.poll(); await monitor.work();
+    assert.equal(investigations, 1);
+    assert.equal(monitor.snapshot().jobs[0]?.status, "completed");
+    monitor.close();
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
 test("a running revision that returns after supersession is investigated again", async () => {
   const directory = mkdtempSync(join(tmpdir(), "tenet-monitor-"));
   let revisions = [{ number: 1, baseSha: a, headSha: b, draft: false }];
@@ -542,6 +598,35 @@ test("watcher reconciles a lost report after the PR changes without writing a st
     monitor.close();
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
+
+for (const returnsBeforeReconciliation of [true, false]) {
+  test(`returning revision resumes a reconciled publication ${returnsBeforeReconciliation ? "before" : "after"} reconciliation`, async () => {
+    const { upsertReport } = await import("../src/github/report.js");
+    const directory = mkdtempSync(join(tmpdir(), "tenet-monitor-"));
+    let revisions = [{ number: 1, baseSha: a, headSha: b, draft: false }];
+    let body = "", posts = 0, investigations = 0;
+    const report = { repository: "owner/repo", number: 1, baseSha: a, headSha: b, investigationId: "11111111-1111-4111-8111-111111111111", issueNumbers: [], issueReferencesTruncated: false, image: `maven@sha256:${"c".repeat(64)}`, status: "blocked" as const, reason: "missing_dependency" as const };
+    const api = { actor: async () => 7, current: async () => ({ state: "open", draft: false, baseSha: revisions[0]!.baseSha, headSha: revisions[0]!.headSha }),
+      comments: async () => body ? [{ id: 9, authorId: 7, body }] : [],
+      create: async (value: string): Promise<{ id: number }> => { posts++; body = value; throw new Error("response lost"); }, update: async (id: number) => ({ id }) };
+    try {
+      const options = { directory, repository: "owner/repo", list: async () => revisions,
+        investigate: async () => { investigations++; return { status: "completed" as const }; },
+        publish: async () => { await upsertReport(join(directory, "publication"), report, api, 7); },
+        reconcilePublication: async () => { await upsertReport(join(directory, "publication"), report, api, 7, undefined, { reconcileOnly: true }); } };
+      let monitor = createMonitor(options);
+      await monitor.poll(); await monitor.work();
+      revisions = [{ number: 1, baseSha: b, headSha: a, draft: false }]; await monitor.poll();
+      if (returnsBeforeReconciliation) { revisions = [{ number: 1, baseSha: a, headSha: b, draft: false }]; await monitor.poll(); }
+      await monitor.work(); monitor.close();
+      monitor = createMonitor(options);
+      revisions = [{ number: 1, baseSha: a, headSha: b, draft: false }]; await monitor.poll(); await monitor.work();
+      assert.equal(monitor.snapshot().jobs[0]?.status, "completed");
+      assert.equal(investigations, 1); assert.equal(posts, 1);
+      monitor.close();
+    } finally { rmSync(directory, { recursive: true, force: true }); }
+  });
+}
 
 test("stale uncertain publication with no matching remote comment remains blocked", async () => {
   const { upsertReport } = await import("../src/github/report.js");
