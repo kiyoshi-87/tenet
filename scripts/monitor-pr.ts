@@ -2,7 +2,7 @@ import { existsSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { githubApiRequest, githubCommentApi } from "../src/github/comment-api.js";
-import { publishPrWorkflow } from "../src/workflow/publish-pr.js";
+import { canPublishBlockedPrWorkflow, publishPrWorkflow } from "../src/workflow/publish-pr.js";
 import { githubRead } from "../src/github/pr-evidence.js";
 import { listOpenPullRequests } from "../src/monitor/github.js";
 import { createMonitor, runMonitor } from "../src/monitor/monitor.js";
@@ -40,12 +40,13 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<void> 
       return runInvestigationProcess(process.execPath, args, childEnv, signal, { recordPath: join(workers, `${job.key}.json`), key: job.key, stageDirectory: directory, stageTimeoutMs: stageTimeout });
     },
     reconcile: job => reconcileInvestigationProcess(join(workers, `${job.key}.json`), job.key, join(jobs, job.key)),
+    canPublishBlocked: async job => canPublishBlockedPrWorkflow(join(jobs, job.key), job),
     ...(publish ? { publish: async (job: import("../src/monitor/monitor.js").Job) => {
       const api = githubCommentApi(job.repository, job.number, githubApiRequest(config.token!));
-      await publishPrWorkflow(join(jobs, job.key), api, await api.actor());
+      await publishPrWorkflow(join(jobs, job.key), api, await api.actor(), { blockedReason: job.blockedReport, expectedJob: job });
     }, reconcilePublication: async (job: import("../src/monitor/monitor.js").Job) => {
       const api = githubCommentApi(job.repository, job.number, githubApiRequest(config.token!));
-      await publishPrWorkflow(join(jobs, job.key), api, await api.actor(), { reconcileOnly: true });
+      await publishPrWorkflow(join(jobs, job.key), api, await api.actor(), { reconcileOnly: true, blockedReason: job.blockedReport, expectedJob: job });
     } } : {}),
   });
   const controller = new AbortController();

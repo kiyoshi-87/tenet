@@ -4,11 +4,14 @@ import { durableWrite } from "../storage/fs.js";
 import { acquireDirectoryGuard } from "../workflow/directory-guard.js";
 import { redactSecrets } from "../diagnostics/failure.js";
 import { stablePrKey } from "../workflow/stable-pr-workflow.js";
+import type { BlockedWorkReason } from "../workflow/publish-pr.js";
 
-export class UncertainWorkError extends Error {}
+export class UncertainWorkError extends Error {
+  constructor(message: string, readonly blockedReport?: BlockedWorkReason) { super(message); }
+}
 
 export type Revision = { number: number; baseSha: string; headSha: string; draft: boolean };
-export type Job = { repository: string; number: number; baseSha: string; headSha: string; key: string; status: "queued" | "running" | "ready_to_publish" | "publishing" | "completed" | "blocked" | "superseded"; reason?: string; publicationReason?: string; publicationOutcome?: "completed" | "blocked"; publicationReconciliation?: boolean; supersededFrom?: "queued" | "running" | "ready_to_publish" | "publishing" };
+export type Job = { repository: string; number: number; baseSha: string; headSha: string; key: string; status: "queued" | "running" | "ready_to_publish" | "publishing" | "completed" | "blocked" | "superseded"; reason?: string; publicationReason?: string; publicationOutcome?: "completed" | "blocked"; blockedReport?: BlockedWorkReason; pendingFailure?: { reason: string; blockedReport?: BlockedWorkReason }; publicationReconciliation?: boolean; supersededFrom?: "queued" | "running" | "ready_to_publish" | "publishing" };
 type Event = { timestamp: string; type: string; key?: string; reason?: string; outcome?: string; revisions?: Revision[]; counts?: { discovered: number; eligible: number; draft: number }; transitions?: Array<{ key: string; from: string | null; to: string }> };
 type State = { version: 1; repository: string; jobs: Job[]; events: Event[]; activeKey?: string; reconciliationError?: string };
 export type MonitorOptions = {
@@ -21,6 +24,7 @@ export type MonitorOptions = {
   /** Persist a pre-start marker before the monitor records an active worker. */
   prepareInvestigation?(job: Job): void;
   publish?(job: Job): Promise<void>;
+  canPublishBlocked?(job: Job): Promise<boolean>;
   reconcilePublication?(job: Job): Promise<void>;
   /** Must establish that all work left by a prior process has stopped. */
   reconcile?(job: Job): Promise<void>;
@@ -47,7 +51,8 @@ export function createMonitor(options: MonitorOptions) {
     const keys = new Set<string>();
     for (const job of state.jobs) {
       try {
-        if (!job || job.repository?.toLowerCase() !== state.repository.toLowerCase() || stablePrKey(job) !== job.key || keys.has(job.key) || !["queued", "running", "ready_to_publish", "publishing", "completed", "blocked", "superseded"].includes(job.status) || (job.supersededFrom !== undefined && !["queued", "running", "ready_to_publish", "publishing"].includes(job.supersededFrom)) || (job.publicationOutcome !== undefined && !["completed", "blocked"].includes(job.publicationOutcome)) || (job.publicationReason !== undefined && typeof job.publicationReason !== "string") || (job.publicationReconciliation !== undefined && typeof job.publicationReconciliation !== "boolean")) throw new Error();
+        if (!job || job.repository?.toLowerCase() !== state.repository.toLowerCase() || stablePrKey(job) !== job.key || keys.has(job.key) || !["queued", "running", "ready_to_publish", "publishing", "completed", "blocked", "superseded"].includes(job.status) || (job.supersededFrom !== undefined && !["queued", "running", "ready_to_publish", "publishing"].includes(job.supersededFrom)) || (job.publicationOutcome !== undefined && !["completed", "blocked"].includes(job.publicationOutcome)) || (job.blockedReport !== undefined && !["worker_failure", "stage_timeout", "investigation_timeout"].includes(job.blockedReport)) || (job.publicationReason !== undefined && typeof job.publicationReason !== "string") || (job.publicationReconciliation !== undefined && typeof job.publicationReconciliation !== "boolean")) throw new Error();
+        if (job.pendingFailure !== undefined && (!job.pendingFailure || typeof job.pendingFailure.reason !== "string" || (job.pendingFailure.blockedReport !== undefined && !["worker_failure", "stage_timeout", "investigation_timeout"].includes(job.pendingFailure.blockedReport)))) throw new Error();
       } catch { throw new Error("Invalid monitor state job"); }
       keys.add(job.key);
     }
@@ -106,6 +111,20 @@ export function createMonitor(options: MonitorOptions) {
     })();
     try { await polling; } finally { polling = undefined; }
   };
+  const finishFailure = async (job: Job) => {
+    const failure = job.pendingFailure;
+    if (!failure) return;
+    const from = job.status;
+    if (job.status !== "superseded") {
+      job.status = "blocked"; job.reason = failure.reason;
+      if (options.publish && options.canPublishBlocked && failure.blockedReport && await options.canPublishBlocked({ ...job })) {
+        guard.assertOwned(); coordination?.assertOwned();
+        job.status = "ready_to_publish"; job.publicationOutcome = "blocked"; job.publicationReason = failure.reason; job.blockedReport = failure.blockedReport;
+      }
+    }
+    delete job.pendingFailure;
+    event("investigation_finished", job.key, failure.reason, { outcome: job.status, ...(from !== job.status ? { transitions: [{ key: job.key, from, to: job.status }] } : {}) });
+  };
   return {
     poll,
     async work() {
@@ -119,7 +138,10 @@ export function createMonitor(options: MonitorOptions) {
             if (!interrupted || !options.reconcile) throw new Error("Interrupted work requires process and container reconciliation");
             await options.reconcile({ ...interrupted });
             guard.assertOwned();
+            const failed = !!interrupted.pendingFailure;
+            if (failed) await finishFailure(interrupted);
             delete state.activeKey; delete state.reconciliationError; recoveryNeeded = false; save();
+            if (failed) return;
           } catch (error) {
             state.reconciliationError = redactSecrets(error instanceof Error ? error.message : "Reconciliation failed");
             recoveryFailed = true; event("reconciliation_failed", state.activeKey, state.reconciliationError); save(); return;
@@ -131,11 +153,12 @@ export function createMonitor(options: MonitorOptions) {
           try {
             await options.reconcilePublication({ ...stale });
             guard.assertOwned(); coordination?.assertOwned();
+            const from = stale.status;
             stale.status = lastEligibleKeys?.has(stale.key) ? "ready_to_publish" : "superseded";
             if (stale.status === "superseded") stale.supersededFrom = "publishing";
             else delete stale.supersededFrom;
             delete stale.publicationReconciliation; stale.reason = stale.publicationReason;
-            attemptedPublications.delete(stale.key); event("publication_reconciled", stale.key);
+            attemptedPublications.delete(stale.key); event("publication_reconciled", stale.key, undefined, { transitions: [{ key: stale.key, from, to: stale.status }] });
           }
           catch (error) { stale.reason = redactSecrets(error instanceof Error ? error.message : "Publication reconciliation failed"); event("reconciliation_failed", stale.key, stale.reason); }
           save(); return;
@@ -165,6 +188,7 @@ export function createMonitor(options: MonitorOptions) {
             delete state.activeKey;
             if ((job as Job).status === "running" && !controller.signal.aborted && options.publish && (result.status === "completed" || result.publishable === true)) {
               job.status = "ready_to_publish"; job.publicationOutcome = result.status; job.reason = result.reason && redactSecrets(result.reason); job.publicationReason = job.reason;
+              event("publication_ready", job.key, undefined, { transitions: [{ key: job.key, from: "running", to: job.status }] });
             }
             save();
           }
@@ -182,13 +206,14 @@ export function createMonitor(options: MonitorOptions) {
         } catch (error) {
           if (error instanceof UncertainWorkError) {
             const reason = redactSecrets(error.message);
+            job.pendingFailure = { reason, ...(error.blockedReport ? { blockedReport: error.blockedReport } : {}) }; save();
             try {
               if (!options.reconcile) throw new Error("Process and container reconciliation required");
               await options.reconcile({ ...job });
               guard.assertOwned(); coordination?.assertOwned();
-              if ((job as Job).status !== "superseded") { terminalFrom = job.status; job.status = "blocked"; job.reason = reason; }
+              await finishFailure(job);
               delete state.activeKey; delete state.reconciliationError;
-              event("investigation_finished", job.key, reason, { outcome: job.status, ...(terminalFrom ? { transitions: [{ key: job.key, from: terminalFrom, to: job.status }] } : {}) }); save(); return;
+              save(); return;
             } catch (cleanup) {
               state.reconciliationError = `${reason}; ${redactSecrets(cleanup instanceof Error ? cleanup.message : "Reconciliation failed")}`; recoveryNeeded = true; recoveryFailed = true;
               event("reconciliation_failed", job.key, state.reconciliationError); save(); return;

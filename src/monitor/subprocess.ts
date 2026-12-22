@@ -81,6 +81,7 @@ export async function runInvestigationProcess(program: string, args: string[], e
   if (!pid) { child.once("error", () => {}); throw new Error("Could not start investigation worker"); }
   let terminated = false;
   let limitReason = "Investigation timeout; process and container reconciliation required";
+  let limitKind: "investigation_timeout" | "stage_timeout" | undefined = "investigation_timeout";
   const abort = () => { terminated = true; try { process.kill(-pid, "SIGKILL"); } catch { /* Reconciliation verifies the result. */ } };
   signal.addEventListener("abort", abort, { once: true });
   let stageTimer: NodeJS.Timeout | undefined;
@@ -106,10 +107,10 @@ export async function runInvestigationProcess(program: string, args: string[], e
             throw error;
           }
           if (now - observations.get(stage)! >= limit || now - Date.parse(started.startedAt as string) >= limit) {
-            limitReason = `${stage} stage timeout; process and container reconciliation required`; abort(); break;
+            limitReason = `${stage} stage timeout; process and container reconciliation required`; limitKind = "stage_timeout"; abort(); break;
           }
         }
-      } catch { limitReason = "Stage state uncertain; process and container reconciliation required"; abort(); }
+      } catch { limitReason = "Stage state uncertain; process and container reconciliation required"; limitKind = undefined; abort(); }
     }, Math.min(250, limit));
   }
   try {
@@ -126,7 +127,7 @@ export async function runInvestigationProcess(program: string, args: string[], e
       child.once("error", () => reject(new UncertainWorkError("Worker process state uncertain; reconciliation required")));
       child.once("close", (code, exitSignal) => resolve({ code, signal: exitSignal }));
     });
-    if (terminated) throw new UncertainWorkError(limitReason);
+    if (terminated) throw new UncertainWorkError(limitReason, limitKind);
     if (members(pid).length) throw new UncertainWorkError("Investigation descendants remain; reconciliation required");
     if (result.code === 2 && !result.signal && identity?.stageDirectory) {
       try {
@@ -139,7 +140,7 @@ export async function runInvestigationProcess(program: string, args: string[], e
         return { status: "blocked", reason: preparation.reason, publishable: true };
       } catch { throw new UncertainWorkError("Blocked preparation evidence invalid; reconciliation required"); }
     }
-    if (result.code !== 0 || result.signal) throw new UncertainWorkError("Investigation worker failed; process and container reconciliation required");
+    if (result.code !== 0 || result.signal) throw new UncertainWorkError("Investigation worker failed; process and container reconciliation required", "worker_failure");
     return { status: "completed" };
   } finally { if (stageTimer) clearInterval(stageTimer); signal.removeEventListener("abort", abort); }
 }

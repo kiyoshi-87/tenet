@@ -54,7 +54,10 @@ export interface BlockedReportInput extends ReportIdentity {
     | "missing_dependency"
     | "infrastructure_error"
     | "validation_failed"
-    | "preparation_error";
+    | "preparation_error"
+    | "worker_failure"
+    | "stage_timeout"
+    | "investigation_timeout";
 }
 type AnyReportInput = ReportInput | BlockedReportInput;
 export interface PublicationLineage {
@@ -121,6 +124,9 @@ export function renderReport(input: AnyReportInput): string {
         "infrastructure_error",
         "validation_failed",
         "preparation_error",
+        "worker_failure",
+        "stage_timeout",
+        "investigation_timeout",
       ].includes(input.reason)
     )
       throw new Error("Invalid blocked reason");
@@ -130,10 +136,13 @@ export function renderReport(input: AnyReportInput): string {
       `Pinned base: \`${input.baseSha}\`  `,
       `Pinned PR head: \`${input.headSha}\``,
       "",
-      `Dependency preparation outcome: **${input.reason}**.`,
-      "No generated tests were run. This is not a regression finding; the investigation needs a prepared offline Maven cache and a successful validation of both revisions before it can continue.",
+      ...(["worker_failure", "stage_timeout", "investigation_timeout"].includes(input.reason)
+        ? [`Investigation stopped: **${input.reason === "worker_failure" ? "worker failed" : input.reason === "stage_timeout" ? "stage timeout" : "investigation timeout"}**.`, "The investigation is incomplete; this is not a regression finding. Review the retained local evidence and failure details before deciding how to proceed."]
+        : [`Dependency preparation outcome: **${input.reason}**.`, "No generated tests were run. This is not a regression finding; the investigation needs a prepared offline Maven cache and a successful validation of both revisions before it can continue."]),
       "",
-      "Reproduction: use the pinned revisions and the same restricted offline Maven/JDK image and dependency cache. Contact the operator for local preparation evidence and configuration.",
+      ["worker_failure", "stage_timeout", "investigation_timeout"].includes(input.reason)
+        ? "Review the retained investigation artifacts and logs with the operator before retrying the pinned revisions."
+        : "Reproduction: use the pinned revisions and the same restricted offline Maven/JDK image and dependency cache. Contact the operator for local preparation evidence and configuration.",
     ].join("\n");
   }
   if (!Array.isArray(input.outcomes) || input.outcomes.length > 20)
