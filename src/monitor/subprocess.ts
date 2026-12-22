@@ -8,6 +8,7 @@ import { reconcileMavenContainer } from "../runner/maven-runner.js";
 import type { CommandExecutor } from "../contracts/index.js";
 import { stablePrKey } from "../workflow/stable-pr-workflow.js";
 import { UncertainWorkError } from "./monitor.js";
+import { verifyStageArtifact } from "../workflow/pr-workflow.js";
 
 type Record = { version: 1; key: string; pid: number; start: string; boot: string };
 function proc(pid: number): { group: number; start: string; state: string } | undefined {
@@ -66,7 +67,7 @@ export async function reconcileInvestigationProcess(recordPath: string, key: str
   await reconcileMavenContainer({ investigationId: identity.investigationId, role: "candidate" }, execute);
 }
 
-export async function runInvestigationProcess(program: string, args: string[], env: NodeJS.ProcessEnv, signal: AbortSignal, identity?: { recordPath: string; key: string; stageDirectory?: string; stageTimeoutMs?: number }): Promise<{ status: "completed" }> {
+export async function runInvestigationProcess(program: string, args: string[], env: NodeJS.ProcessEnv, signal: AbortSignal, identity?: { recordPath: string; key: string; stageDirectory?: string; stageTimeoutMs?: number }): Promise<{ status: "completed" | "blocked"; reason?: string; publishable?: boolean }> {
   if (signal.aborted) throw new Error("Investigation timeout before start");
   const bootstrap = fileURLToPath(new URL("./worker-bootstrap.js", import.meta.url));
   const child = identity ? spawn(process.execPath, [bootstrap, program, ...args], { detached: true, stdio: ["pipe", "ignore", "ignore"], env }) : spawn(program, args, { detached: true, stdio: "ignore", env });
@@ -120,8 +121,19 @@ export async function runInvestigationProcess(program: string, args: string[], e
       child.once("close", (code, exitSignal) => resolve({ code, signal: exitSignal }));
     });
     if (terminated) throw new UncertainWorkError(limitReason);
-    if (result.code !== 0 || result.signal) throw new UncertainWorkError("Investigation worker failed; process and container reconciliation required");
     if (members(pid).length) throw new UncertainWorkError("Investigation descendants remain; reconciliation required");
+    if (result.code === 2 && !result.signal && identity?.stageDirectory) {
+      try {
+        const dir = identity.stageDirectory;
+        const config = JSON.parse(readFileSync(join(dir, "configuration.json"), "utf8"));
+        const record = JSON.parse(readFileSync(join(dir, "identity.json"), "utf8"));
+        if (!UUID_V4_PATTERN.test(record.investigationId) || createHash("sha256").update(JSON.stringify(config)).digest("hex") !== record.fingerprint || !config.expectedRevision || stablePrKey({ repository: config.repository, number: config.number, ...config.expectedRevision }) !== identity.key) throw new Error();
+        const preparation = JSON.parse(verifyStageArtifact(dir, record.investigationId, "prepare"));
+        if (preparation.status !== "blocked" || typeof preparation.reason !== "string") throw new Error();
+        return { status: "blocked", reason: preparation.reason, publishable: true };
+      } catch { throw new UncertainWorkError("Blocked preparation evidence invalid; reconciliation required"); }
+    }
+    if (result.code !== 0 || result.signal) throw new UncertainWorkError("Investigation worker failed; process and container reconciliation required");
     return { status: "completed" };
   } finally { if (stageTimer) clearInterval(stageTimer); signal.removeEventListener("abort", abort); }
 }

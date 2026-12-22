@@ -420,6 +420,7 @@ export async function upsertReport(
   api: CommentApi,
   authorId: number,
   lineage?: PublicationLineage,
+  options?: { reconcileOnly?: boolean },
 ): Promise<{ id: number; action: "created" | "updated" | "unchanged" }> {
   if (!Number.isSafeInteger(authorId) || authorId < 1)
     throw new Error("Invalid publication identity");
@@ -477,7 +478,7 @@ export async function upsertReport(
     };
     if ((await api.actor()) !== authorId)
       throw new Error("Publication author does not match authenticated user");
-    await verify();
+    if (!options?.reconcileOnly) await verify();
     lock.requireLock();
     const comments = await api.comments();
     lock.requireLock();
@@ -490,6 +491,14 @@ export async function upsertReport(
     );
     if (resolvedPending && existing) {
       saveIntent("ready", previous!.digest as string, existing.id);
+    }
+    if (options?.reconcileOnly) {
+      if (!previous || !existing || createHash("sha256").update(existing.body).digest("hex") !== previous.digest)
+        throw new Error("Uncertain publication write; manual reconciliation required");
+      lock.requireLock();
+      durableWrite(join(directory, "publication-receipt.json"), JSON.stringify({ ...lineageFields, id: existing.id, digest: previous.digest, action: "unchanged" }));
+      if (existsSync(blockerPath)) unlinkSync(blockerPath);
+      return { id: existing.id, action: "unchanged" };
     }
     if (existing && existing.body === body) {
       lock.requireLock();

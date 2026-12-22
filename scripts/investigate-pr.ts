@@ -85,7 +85,7 @@ function readLatestStageError(directory: string, nodeId?: string): FailureRecord
 }
 
 class InvestigationSummaryError extends Error {
-  constructor(summary: string) {
+  constructor(summary: string, readonly blockedPreparation = false) {
     super(summary);
     this.name = "InvestigationSummaryError";
   }
@@ -207,7 +207,9 @@ async function main() {
         { mode: 0o600 },
       );
     }
-    throw new InvestigationSummaryError(buildInvestigationFailureSummary(run.result, config.directory, process.env));
+    const blockedPreparation = failedStep?.nodeId === "analyze" && existsSync(preparationPath) &&
+      JSON.parse(readFileSync(preparationPath, "utf8")).status === "blocked";
+    throw new InvestigationSummaryError(buildInvestigationFailureSummary(run.result, config.directory, process.env), blockedPreparation);
   }
   if (publish) {
     const api = githubCommentApi(config.input.repository, config.input.number, githubApiRequest(config.token!));
@@ -223,6 +225,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       const record = serializeFailure(error, { extraSecrets: collectEnvSecrets(process.env) });
       console.error(formatFailureSummary(record));
     }
-    process.exitCode = 1;
+    process.exitCode = error instanceof InvestigationSummaryError && error.blockedPreparation ? 2 : 1;
   });
 }

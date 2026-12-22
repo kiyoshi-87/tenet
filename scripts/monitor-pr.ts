@@ -42,6 +42,9 @@ export async function main(env: NodeJS.ProcessEnv = process.env): Promise<void> 
     ...(publish ? { publish: async (job: import("../src/monitor/monitor.js").Job) => {
       const api = githubCommentApi(job.repository, job.number, githubApiRequest(config.token!));
       await publishPrWorkflow(join(jobs, job.key), api, await api.actor());
+    }, reconcilePublication: async (job: import("../src/monitor/monitor.js").Job) => {
+      const api = githubCommentApi(job.repository, job.number, githubApiRequest(config.token!));
+      await publishPrWorkflow(join(jobs, job.key), api, await api.actor(), { reconcileOnly: true });
     } } : {}),
   });
   const controller = new AbortController();

@@ -61,6 +61,7 @@ export async function publishPrWorkflow(
   directory: string,
   api: CommentApi,
   authorId: number,
+  options?: { reconcileOnly?: boolean },
 ) {
   const read = <T>(name: string): T =>
     JSON.parse(readFileSync(join(directory, name), "utf8")) as T;
@@ -112,7 +113,7 @@ export async function publishPrWorkflow(
         },
         api,
         authorId,
-        lineage,
+        lineage, options,
       );
     }
     if (preparation.status !== "ready")
@@ -202,6 +203,6 @@ export async function publishPrWorkflow(
     },
     api,
     authorId,
-    lineage,
+    lineage, options,
   );
 }
