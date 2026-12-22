@@ -1,19 +1,7 @@
 import { createHash } from "node:crypto";
-import {
-  closeSync,
-  constants,
-  existsSync,
-  fstatSync,
-  fsyncSync,
-  mkdirSync,
-  openSync,
-  readFileSync,
-  unlinkSync,
-  writeFileSync,
-} from "node:fs";
+import { closeSync, existsSync, fstatSync, mkdirSync, readFileSync, unlinkSync } from "node:fs";
 import { join } from "node:path";
 import { collectEnvSecrets, redactSecrets } from "../diagnostics/failure.js";
-import { validatePatchPaths } from "../repair/patch.js";
 import {
   MAX_ALLOWED_REPAIR_FILES,
   validateRepairPath,
@@ -22,20 +10,33 @@ import {
 import type { RepairResult } from "../repair/repair.js";
 import { compareWorkspaceNames } from "../sandbox/string-order.js";
 import {
-  acquireFlock,
-  durableWrite,
-  isSameRegularFile,
   openReadNoFollow,
+  REPO_PATTERN,
   SHA1_HEX_PATTERN,
   SHA256_HEX_PATTERN,
-  syncDirectory,
 } from "../storage/fs.js";
 import {
-  PROPOSAL_BRANCH_PREFIX,
+  applyUnifiedDiff,
+  parseUnifiedDiffSections,
+  type FilePatchSection,
+} from "./apply-patch.js";
+import {
+  gitBlobSha1,
+  hasTenetProvenance,
   isTenetProposalBranch,
+  PROPOSAL_BRANCH_PREFIX,
   type ProposalApi,
   type ProposalTreeEntry,
+  type ProposalTreeNode,
 } from "./proposal-api.js";
+import {
+  acquireProposalLock,
+  readProposalIntent,
+  writeProposalBlocker,
+  writeProposalIntent,
+  writeProposalReceipt,
+  type ProposalReceipt,
+} from "./proposal-state.js";
 import {
   evaluateRemoteChecks,
   type CheckRunResult,
@@ -50,19 +51,16 @@ import {
   type ReportInput,
 } from "./report.js";
 
-export { PROPOSAL_BRANCH_PREFIX, isTenetProposalBranch };
+export { PROPOSAL_BRANCH_PREFIX, hasTenetProvenance, isTenetProposalBranch };
 
-const PROPOSAL_LOCK_TAG = "tenet-proposal-guarded-lock-v1\n";
 const MAX_PATCH_BYTES = 4 * 1024 * 1024;
 const MAX_FILE_BYTES = 4 * 1024 * 1024;
 const ISO_UTC_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
-const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 
 export interface ProposalPublicationPolicy {
   repairAuthorization: RepairAuthorization;
   publishEnabled: boolean;
   repository: string;
-  allowForkWrites?: boolean;
   requiredChecks?: readonly string[];
   requiredQualityGate?: string;
 }
@@ -101,32 +99,16 @@ export interface PublishProposalResult {
   localVerification: "passed";
   remoteChecks: RemoteCheckEvaluation;
   ready: boolean;
+  commentLinked: boolean;
   autoMerge: false;
   contributorBranchModified: false;
   comment?: { id: number; action: "created" | "updated" | "unchanged" };
 }
 
-interface ProposalIntent {
-  phase: "pending" | "ready";
-  investigationId: string;
-  repository: string;
-  number: number;
-  expectedBase: string;
-  expectedHead: string;
-  proposalBranch: string;
-  targetCommitSha: string;
-  treeSha: string;
-  patchSha256: string;
-  allowedFiles: string[];
-  provenanceMarker: string;
-  attemptId?: string;
-  omegaRunId?: string;
-}
-
 interface ValidatedFile {
   path: string;
   bytes: Buffer;
-  mode: "100644" | "100755";
+  mode: "100644";
 }
 
 function parseUtcTimestamp(value: string | undefined): number | undefined {
@@ -198,61 +180,6 @@ export function buildProposalCommitMessage(input: {
     `Tenet-Proposal-Branch: ${input.proposalBranch}`,
     "Tenet-Auto-Merge: false",
   ].join("\n");
-}
-
-function parseTrailers(message: string): Map<string, string> {
-  const trailers = new Map<string, string>();
-  for (const line of message.split(/\r?\n/)) {
-    const match = /^(Tenet-[A-Za-z0-9-]+):\s*(.+)$/.exec(line);
-    if (match && match[1] && match[2]) {
-      trailers.set(match[1], match[2].trim());
-    }
-  }
-  return trailers;
-}
-
-/** Check whether a commit message carries all required Tenet provenance trailers (and optional exact values). */
-export function hasTenetProvenance(
-  message: string,
-  expected?: {
-    investigationId?: string;
-    baseSha?: string;
-    headSha?: string;
-    patchSha256?: string;
-    proposalBranch?: string;
-  },
-): boolean {
-  if (typeof message !== "string" || !message.trim()) return false;
-  const trailers = parseTrailers(message);
-  const investigationId = trailers.get("Tenet-Investigation-Id");
-  const baseSha = trailers.get("Tenet-Base-Sha");
-  const headSha = trailers.get("Tenet-Head-Sha");
-  const patchSha256 = trailers.get("Tenet-Patch-Sha256");
-  const proposalBranch = trailers.get("Tenet-Proposal-Branch");
-  const autoMerge = trailers.get("Tenet-Auto-Merge");
-  if (
-    !investigationId ||
-    !baseSha ||
-    !headSha ||
-    !patchSha256 ||
-    !proposalBranch ||
-    autoMerge !== "false"
-  ) {
-    return false;
-  }
-  if (!SHA1_HEX_PATTERN.test(baseSha) || !SHA1_HEX_PATTERN.test(headSha)) return false;
-  if (!SHA256_HEX_PATTERN.test(patchSha256)) return false;
-  if (!isTenetProposalBranch(proposalBranch)) return false;
-  if (expected?.investigationId !== undefined && investigationId !== expected.investigationId) {
-    return false;
-  }
-  if (expected?.baseSha !== undefined && baseSha !== expected.baseSha) return false;
-  if (expected?.headSha !== undefined && headSha !== expected.headSha) return false;
-  if (expected?.patchSha256 !== undefined && patchSha256 !== expected.patchSha256) return false;
-  if (expected?.proposalBranch !== undefined && proposalBranch !== expected.proposalBranch) {
-    return false;
-  }
-  return true;
 }
 
 function validatePolicyAndIdentity(input: PublishProposalInput): {
@@ -336,7 +263,7 @@ function validatePatchAndFiles(
   allowedFiles: readonly string[],
   repairedFiles: readonly ProposalRepairedFile[],
   extraSecrets: readonly string[],
-): ValidatedFile[] {
+): { files: ValidatedFile[]; sections: Map<string, FilePatchSection> } {
   const fd = openReadNoFollow(patchPath);
   let patchBytes: Buffer;
   try {
@@ -356,8 +283,11 @@ function validatePatchAndFiles(
     throw new Error("Repair patch SHA-256 mismatch");
   }
   const patchText = patchBytes.toString("utf8");
-  const touchedPatchFiles = validatePatchPaths(patchText, allowedFiles);
-  if (redactSecrets(patchText, { extraSecrets, maxBytes: patchBytes.byteLength + 1024 }) !== patchText) {
+  const sections = parseUnifiedDiffSections(patchText, allowedFiles);
+  const touchedPatchFiles = [...sections.keys()].sort(compareWorkspaceNames);
+  if (
+    redactSecrets(patchText, { extraSecrets, maxBytes: patchBytes.byteLength + 1024 }) !== patchText
+  ) {
     throw new Error("Repair patch contains potential secret material");
   }
 
@@ -372,8 +302,8 @@ function validatePatchAndFiles(
     if (seen.has(path)) throw new Error(`Duplicate repaired file path: ${path}`);
     if (!allowedSet.has(path)) throw new Error(`Out-of-scope repaired file: ${path}`);
     const mode = entry.mode ?? "100644";
-    if (mode !== "100644" && mode !== "100755") {
-      throw new Error(`Disallowed file mode for ${path}: ${mode}`);
+    if (mode !== "100644") {
+      throw new Error(`Disallowed file mode for ${path}: ${mode} (only 100644 is allowed)`);
     }
     const bytes = Buffer.isBuffer(entry.content)
       ? entry.content
@@ -399,122 +329,74 @@ function validatePatchAndFiles(
   ) {
     throw new Error("Repaired files do not match the files touched by the verified patch");
   }
-  return validated;
+  return { files: validated, sections };
 }
 
-function acquireProposalLock(directory: string): {
-  ownsLock(): boolean;
-  requireLock(): void;
-  release(): void;
-} {
-  const lockPath = join(directory, "proposal.lock");
-  const guardPath = join(directory, "proposal.guard");
-  let guard: number | undefined;
-  let fd: number | undefined;
-  try {
-    guard = openSync(guardPath, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
-    if (!isSameRegularFile(guard, guardPath)) {
-      throw new Error("Proposal guard ownership uncertain");
+async function verifyRepairedFilesAgainstHead(
+  api: ProposalApi,
+  headSha: string,
+  files: readonly ValidatedFile[],
+  sections: ReadonlyMap<string, FilePatchSection>,
+): Promise<void> {
+  for (const file of files) {
+    const section = sections.get(file.path);
+    if (!section) {
+      throw new Error(`Missing patch section for ${file.path}`);
     }
-    acquireFlock(guard, "Proposal locked or guard unavailable; manual reconciliation required");
-    if (!isSameRegularFile(guard, guardPath)) {
-      throw new Error("Proposal guard ownership uncertain");
+    const headFile = await api.getFileContent(headSha, file.path);
+    if (!headFile) {
+      throw new Error(`Base file missing at expected head for ${file.path}`);
     }
-    fsyncSync(guard);
-    syncDirectory(directory);
-    if (existsSync(lockPath)) {
-      const old = openSync(lockPath, constants.O_RDONLY | constants.O_NOFOLLOW);
-      try {
-        if (
-          !isSameRegularFile(old, lockPath) ||
-          fstatSync(old).size !== Buffer.byteLength(PROPOSAL_LOCK_TAG) ||
-          readFileSync(old, "utf8") !== PROPOSAL_LOCK_TAG
-        ) {
-          throw new Error("Proposal locked; manual reconciliation required");
-        }
-        unlinkSync(lockPath);
-      } finally {
-        closeSync(old);
-      }
+    const expectedBytes = applyUnifiedDiff(headFile.bytes, section);
+    if (!expectedBytes.equals(file.bytes)) {
+      throw new Error(`Repaired file content does not match verified patch for ${file.path}`);
     }
-    fd = openSync(lockPath, "wx", 0o600);
-    writeFileSync(fd, PROPOSAL_LOCK_TAG);
-    fsyncSync(fd);
-    syncDirectory(directory);
-  } catch (error) {
-    if (fd !== undefined) closeSync(fd);
-    if (guard !== undefined) closeSync(guard);
-    throw error;
   }
-  const lockFd = fd;
-  const guardFd = guard;
-  const ownsLock = () => {
-    try {
-      return isSameRegularFile(lockFd, lockPath) && isSameRegularFile(guardFd, guardPath);
-    } catch {
-      return false;
-    }
-  };
-  return {
-    ownsLock,
-    requireLock() {
-      if (!ownsLock()) {
-        throw new Error("Proposal lock ownership lost; manual reconciliation required");
-      }
-    },
-    release() {
-      try {
-        if (ownsLock()) unlinkSync(lockPath);
-      } finally {
-        closeSync(lockFd);
-        closeSync(guardFd);
-      }
-    },
-  };
 }
 
-function readProposalIntent(
-  intentPath: string,
-  expected: {
-    repository: string;
-    number: number;
-    investigationId: string;
-    baseSha: string;
-    headSha: string;
-    proposalBranch: string;
-    patchSha256: string;
-  },
-): ProposalIntent | undefined {
-  if (!existsSync(intentPath)) return undefined;
-  let raw: unknown;
-  try {
-    raw = JSON.parse(readFileSync(intentPath, "utf8")) as unknown;
-  } catch {
-    throw new Error("Unrecognized proposal intent; manual reconciliation required");
+function indexLeafTreeEntries(entries: readonly ProposalTreeNode[]): Map<string, string> {
+  const index = new Map<string, string>();
+  for (const entry of entries) {
+    if (entry.type === "tree") continue;
+    if (index.has(entry.path)) {
+      throw new Error(`Duplicate tree entry path: ${entry.path}`);
+    }
+    index.set(entry.path, `${entry.type}:${entry.mode}:${entry.sha}`);
   }
-  if (!raw || typeof raw !== "object" || Array.isArray(raw)) {
-    throw new Error("Unrecognized proposal intent; manual reconciliation required");
+  return index;
+}
+
+async function verifyRemoteTreeMatchesVerifiedFiles(
+  api: ProposalApi,
+  headTreeSha: string,
+  proposalTreeSha: string,
+  files: readonly ValidatedFile[],
+): Promise<void> {
+  const [headTree, proposalTree] = await Promise.all([
+    api.getTree(headTreeSha),
+    api.getTree(proposalTreeSha),
+  ]);
+  if (headTree.truncated || proposalTree.truncated) {
+    throw new Error(
+      "Cannot verify existing proposal tree because tree listing is truncated",
+    );
   }
-  const intent = raw as Record<string, unknown>;
-  if (
-    (intent.phase !== "pending" && intent.phase !== "ready") ||
-    intent.repository !== expected.repository ||
-    intent.number !== expected.number ||
-    intent.investigationId !== expected.investigationId ||
-    intent.expectedBase !== expected.baseSha ||
-    intent.expectedHead !== expected.headSha ||
-    intent.proposalBranch !== expected.proposalBranch ||
-    intent.patchSha256 !== expected.patchSha256 ||
-    typeof intent.targetCommitSha !== "string" ||
-    !SHA1_HEX_PATTERN.test(intent.targetCommitSha) ||
-    typeof intent.treeSha !== "string" ||
-    !SHA1_HEX_PATTERN.test(intent.treeSha) ||
-    typeof intent.provenanceMarker !== "string" ||
-    !Array.isArray(intent.allowedFiles)
-  ) {
-    throw new Error("Proposal intent identity mismatch; manual reconciliation required");
+  const expected = indexLeafTreeEntries(headTree.entries);
+  for (const file of files) {
+    if (!expected.has(file.path)) {
+      throw new Error(`Base tree missing repaired file: ${file.path}`);
+    }
+    expected.set(file.path, `blob:${file.mode}:${gitBlobSha1(file.bytes)}`);
   }
-  return raw as ProposalIntent;
+  const actual = indexLeafTreeEntries(proposalTree.entries);
+  if (expected.size !== actual.size) {
+    throw new Error("Existing proposal commit tree differs from verified repair");
+  }
+  for (const [path, signature] of expected) {
+    if (actual.get(path) !== signature) {
+      throw new Error(`Existing proposal commit tree mismatch at ${path}`);
+    }
+  }
 }
 
 function redactCheckEvaluation(
@@ -576,7 +458,7 @@ export async function publishRepairProposal(
   const extraSecrets = collectEnvSecrets();
   const redact = (value: string) => redactSecrets(value, { extraSecrets });
   const { allowedFiles, patchPath, patchSha256 } = validatePolicyAndIdentity(input);
-  const validatedFiles = validatePatchAndFiles(
+  const { files: validatedFiles, sections } = validatePatchAndFiles(
     patchPath,
     patchSha256,
     allowedFiles,
@@ -614,23 +496,8 @@ export async function publishRepairProposal(
   // Lock contenders do not own the directory, so never write proposal-blocker.json
   // before lock acquisition succeeds.
   const lock = acquireProposalLock(input.directory);
-  const writeBlocker = (reason: string) => {
-    durableWrite(
-      blockerPath,
-      JSON.stringify({
-        ...lineageFields,
-        repository: input.repository,
-        number: input.number,
-        expectedBase: input.baseSha,
-        expectedHead: input.headSha,
-        proposalBranch,
-        reason: redact(reason),
-      }),
-    );
-  };
-  const saveIntent = (phase: "pending" | "ready", targetCommitSha: string, treeSha: string) => {
-    lock.requireLock();
-    const record: ProposalIntent = {
+  const saveIntent = (phase: "pending" | "ready", targetCommitSha: string, treeSha: string) =>
+    writeProposalIntent(lock, intentPath, {
       ...lineageFields,
       phase,
       repository: input.repository,
@@ -643,37 +510,40 @@ export async function publishRepairProposal(
       patchSha256,
       allowedFiles,
       provenanceMarker,
-    };
-    durableWrite(intentPath, JSON.stringify(record));
-  };
+    });
   const saveReceipt = (params: {
     action: "created" | "reconciled" | "unchanged";
     commitSha: string;
     treeSha: string;
     remoteChecks: RemoteCheckEvaluation;
     ready: boolean;
+    commentLinked: boolean;
+    commentId?: number;
+    commentAction?: "created" | "updated" | "unchanged";
+    commentError?: string;
   }) => {
-    lock.requireLock();
-    durableWrite(
-      receiptPath,
-      JSON.stringify({
-        ...lineageFields,
-        repository: input.repository,
-        number: input.number,
-        expectedBase: input.baseSha,
-        expectedHead: input.headSha,
-        proposalBranch,
-        commitSha: params.commitSha,
-        treeSha: params.treeSha,
-        patchSha256,
-        url: proposalUrl,
-        action: params.action,
-        remoteChecks: params.remoteChecks,
-        ready: params.ready,
-        autoMerge: false,
-        contributorBranchModified: false,
-      }),
-    );
+    const receipt: ProposalReceipt = {
+      ...lineageFields,
+      repository: input.repository,
+      number: input.number,
+      expectedBase: input.baseSha,
+      expectedHead: input.headSha,
+      proposalBranch,
+      commitSha: params.commitSha,
+      treeSha: params.treeSha,
+      patchSha256,
+      url: proposalUrl,
+      action: params.action,
+      remoteChecks: params.remoteChecks,
+      ready: params.ready,
+      commentLinked: params.commentLinked,
+      ...(params.commentId !== undefined ? { commentId: params.commentId } : {}),
+      ...(params.commentAction !== undefined ? { commentAction: params.commentAction } : {}),
+      ...(params.commentError !== undefined ? { commentError: params.commentError } : {}),
+      autoMerge: false,
+      contributorBranchModified: false,
+    };
+    writeProposalReceipt(lock, receiptPath, receipt);
   };
 
   const verifyPrFresh = async (): Promise<void> => {
@@ -683,8 +553,12 @@ export async function publishRepairProposal(
     if (current.state !== "open" || current.draft !== false) {
       throw new Error("PR is no longer open and non-draft");
     }
-    if (current.isFork && input.policy.allowForkWrites !== true) {
-      throw new Error("Refusing fork write: proposal publication does not write to forks by default");
+    if (
+      current.isFork ||
+      !current.headRepoFullName ||
+      current.headRepoFullName.toLowerCase() !== input.repository.toLowerCase()
+    ) {
+      throw new Error("Refusing fork write: proposal publication does not write to forks");
     }
     if (proposalBranch === current.headRef || proposalBranch === current.baseRef) {
       throw new Error("Proposal branch collides with PR head or base ref");
@@ -692,6 +566,14 @@ export async function publishRepairProposal(
     if (current.baseSha !== input.baseSha || current.headSha !== input.headSha) {
       throw new Error("PR revision is no longer current");
     }
+  };
+
+  const expectedProvenance = {
+    investigationId: input.investigationId,
+    baseSha: input.baseSha,
+    headSha: input.headSha,
+    patchSha256,
+    proposalBranch,
   };
 
   try {
@@ -708,6 +590,13 @@ export async function publishRepairProposal(
     if (!input.reconcileOnly) {
       await verifyPrFresh();
     }
+    lock.requireLock();
+    await verifyRepairedFilesAgainstHead(
+      input.proposalApi,
+      input.headSha,
+      validatedFiles,
+      sections,
+    );
     lock.requireLock();
     const existingRef = await input.proposalApi.getRef(proposalBranch);
     lock.requireLock();
@@ -729,13 +618,7 @@ export async function publishRepairProposal(
           commit.treeSha !== previous.treeSha ||
           commit.parents.length !== 1 ||
           commit.parents[0] !== input.headSha ||
-          !hasTenetProvenance(commit.message, {
-            investigationId: input.investigationId,
-            baseSha: input.baseSha,
-            headSha: input.headSha,
-            patchSha256,
-            proposalBranch,
-          })
+          !hasTenetProvenance(commit.message, expectedProvenance)
         ) {
           throw new Error("Existing proposal commit does not match recorded intent or provenance");
         }
@@ -763,23 +646,27 @@ export async function publishRepairProposal(
     } else if (input.reconcileOnly) {
       throw new Error("No proposal intent found to reconcile");
     } else if (existingRef !== null) {
-      const commit = await input.proposalApi.getCommit(existingRef.sha);
+      const [commit, headCommit] = await Promise.all([
+        input.proposalApi.getCommit(existingRef.sha),
+        input.proposalApi.getCommit(input.headSha),
+      ]);
       lock.requireLock();
       if (
         commit.parents.length !== 1 ||
         commit.parents[0] !== input.headSha ||
-        !hasTenetProvenance(commit.message, {
-          investigationId: input.investigationId,
-          baseSha: input.baseSha,
-          headSha: input.headSha,
-          patchSha256,
-          proposalBranch,
-        })
+        !hasTenetProvenance(commit.message, expectedProvenance)
       ) {
         throw new Error(
           "Proposal branch already exists with unexpected commit; refusing to overwrite",
         );
       }
+      await verifyRemoteTreeMatchesVerifiedFiles(
+        input.proposalApi,
+        headCommit.treeSha,
+        commit.treeSha,
+        validatedFiles,
+      );
+      lock.requireLock();
       targetCommitSha = commit.sha;
       treeSha = commit.treeSha;
       saveIntent("ready", targetCommitSha, treeSha);
@@ -832,7 +719,14 @@ export async function publishRepairProposal(
         reasons: [staleReason],
       };
       saveIntent("ready", targetCommitSha, treeSha);
-      saveReceipt({ action, commitSha: targetCommitSha, treeSha, remoteChecks: staleChecks, ready: false });
+      saveReceipt({
+        action,
+        commitSha: targetCommitSha,
+        treeSha,
+        remoteChecks: staleChecks,
+        ready: false,
+        commentLinked: false,
+      });
       throw new Error("PR revision changed after proposal branch creation; refusing to claim readiness");
     }
 
@@ -850,13 +744,25 @@ export async function publishRepairProposal(
       }),
       extraSecrets,
     );
-    const ready = remoteChecks.status === "passed";
-    saveReceipt({ action, commitSha: targetCommitSha, treeSha, remoteChecks, ready });
+    const checksPassed = remoteChecks.status === "passed";
+    const hasCommentLinking = Boolean(
+      input.commentApi && input.authorId !== undefined && input.reportInput,
+    );
+
+    // Branch ref is verified at targetCommitSha/treeSha; record intent ready so
+    // retries reconcile the branch with zero duplicate ref creation.
     saveIntent("ready", targetCommitSha, treeSha);
-    lock.requireLock();
 
     let comment: { id: number; action: "created" | "updated" | "unchanged" } | undefined;
-    if (input.commentApi && input.authorId !== undefined && input.reportInput) {
+    if (hasCommentLinking && input.commentApi && input.authorId !== undefined && input.reportInput) {
+      saveReceipt({
+        action,
+        commitSha: targetCommitSha,
+        treeSha,
+        remoteChecks,
+        ready: false,
+        commentLinked: false,
+      });
       const repairProposal: RepairProposalReport = {
         proposalBranch,
         commitSha: targetCommitSha,
@@ -867,14 +773,49 @@ export async function publishRepairProposal(
         autoMerge: false,
         contributorBranchModified: false,
       };
-      comment = await upsertReport(
-        input.directory,
-        { ...input.reportInput, repairProposal },
-        input.commentApi,
-        input.authorId,
-        input.lineage,
-        input.reconcileOnly ? { reconcileOnly: true } : undefined,
-      );
+      try {
+        comment = await upsertReport(
+          input.directory,
+          { ...input.reportInput, repairProposal },
+          input.commentApi,
+          input.authorId,
+          input.lineage,
+          input.reconcileOnly ? { reconcileOnly: true } : undefined,
+        );
+      } catch (commentError) {
+        const redactedCommentError = redact(
+          commentError instanceof Error ? commentError.message : "Comment link failed",
+        );
+        saveReceipt({
+          action,
+          commitSha: targetCommitSha,
+          treeSha,
+          remoteChecks,
+          ready: false,
+          commentLinked: false,
+          commentError: redactedCommentError,
+        });
+        throw commentError;
+      }
+      saveReceipt({
+        action,
+        commitSha: targetCommitSha,
+        treeSha,
+        remoteChecks,
+        ready: checksPassed,
+        commentLinked: true,
+        commentId: comment.id,
+        commentAction: comment.action,
+      });
+    } else {
+      saveReceipt({
+        action,
+        commitSha: targetCommitSha,
+        treeSha,
+        remoteChecks,
+        ready: checksPassed,
+        commentLinked: false,
+      });
     }
 
     if (existsSync(blockerPath)) unlinkSync(blockerPath);
@@ -887,18 +828,27 @@ export async function publishRepairProposal(
       url: proposalUrl,
       localVerification: "passed",
       remoteChecks,
-      ready,
+      ready: checksPassed,
+      commentLinked: comment !== undefined,
       autoMerge: false,
       contributorBranchModified: false,
       ...(comment ? { comment } : {}),
     };
   } catch (error) {
     try {
-      writeBlocker(
-        error instanceof Error
-          ? error.message
-          : "Proposal publication failed or state is uncertain; reconcile before retrying",
-      );
+      writeProposalBlocker(blockerPath, {
+        ...lineageFields,
+        repository: input.repository,
+        number: input.number,
+        expectedBase: input.baseSha,
+        expectedHead: input.headSha,
+        proposalBranch,
+        reason: redact(
+          error instanceof Error
+            ? error.message
+            : "Proposal publication failed or state is uncertain; reconcile before retrying",
+        ),
+      });
     } catch {
       /* Preserve the original failure. */
     }

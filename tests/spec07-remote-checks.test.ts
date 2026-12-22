@@ -162,3 +162,194 @@ test("evaluateRemoteChecks still surfaces failed required checks even when anoth
   assert.equal(result.status, "failed");
   assert.deepEqual(result.failedChecks, ["build"]);
 });
+
+test("evaluateRemoteChecks deduplicates check runs and commit statuses by latest timestamp", () => {
+  // Old failure -> newer success passes
+  const rerunPassed = evaluateRemoteChecks({
+    checkRuns: {
+      available: true,
+      items: [
+        {
+          name: "build",
+          status: "completed",
+          conclusion: "failure",
+          id: 1,
+          completedAt: "2026-12-22T01:00:00Z",
+        },
+        {
+          name: "build",
+          status: "completed",
+          conclusion: "success",
+          id: 2,
+          completedAt: "2026-12-22T01:05:00Z",
+        },
+      ],
+    },
+    commitStatus: {
+      available: true,
+      items: [
+        {
+          context: "ci/verify",
+          state: "failure",
+          id: 10,
+          updatedAt: "2026-12-22T01:00:00Z",
+        },
+        {
+          context: "ci/verify",
+          state: "success",
+          id: 11,
+          updatedAt: "2026-12-22T01:06:00Z",
+        },
+      ],
+    },
+    requiredChecks: ["build", "ci/verify"],
+  });
+  assert.equal(rerunPassed.status, "passed");
+  assert.deepEqual(rerunPassed.failedChecks, []);
+
+  // Old success -> newer failure fails
+  const rerunFailed = evaluateRemoteChecks({
+    checkRuns: {
+      available: true,
+      items: [
+        {
+          name: "build",
+          status: "completed",
+          conclusion: "success",
+          id: 1,
+          completedAt: "2026-12-22T01:00:00Z",
+        },
+        {
+          name: "build",
+          status: "completed",
+          conclusion: "failure",
+          id: 2,
+          completedAt: "2026-12-22T01:05:00Z",
+        },
+      ],
+    },
+    commitStatus: {
+      available: true,
+      items: [
+        {
+          context: "ci/verify",
+          state: "success",
+          id: 10,
+          createdAt: "2026-12-22T01:00:00Z",
+        },
+        {
+          context: "ci/verify",
+          state: "error",
+          id: 11,
+          createdAt: "2026-12-22T01:05:00Z",
+        },
+      ],
+    },
+    requiredChecks: ["build", "ci/verify"],
+  });
+  assert.equal(rerunFailed.status, "failed");
+  assert.deepEqual(rerunFailed.failedChecks, ["build", "ci/verify"]);
+
+  // Numeric id tie-breaker when timestamps match
+  const tieBrokenById = evaluateRemoteChecks({
+    checkRuns: {
+      available: true,
+      items: [
+        {
+          name: "build",
+          status: "completed",
+          conclusion: "failure",
+          id: 100,
+          completedAt: "2026-12-22T01:05:00Z",
+        },
+        {
+          name: "build",
+          status: "completed",
+          conclusion: "success",
+          id: 101,
+          completedAt: "2026-12-22T01:05:00Z",
+        },
+      ],
+    },
+    commitStatus: { available: true, items: [] },
+    requiredChecks: ["build"],
+  });
+  assert.equal(tieBrokenById.status, "passed");
+
+  // Same timestamp without ids -> fail closed
+  const tiedNoId = evaluateRemoteChecks({
+    checkRuns: {
+      available: true,
+      items: [
+        {
+          name: "build",
+          status: "completed",
+          conclusion: "success",
+          completedAt: "2026-12-22T01:05:00Z",
+        },
+        {
+          name: "build",
+          status: "completed",
+          conclusion: "failure",
+          completedAt: "2026-12-22T01:05:00Z",
+        },
+      ],
+    },
+    commitStatus: { available: true, items: [] },
+    requiredChecks: ["build"],
+  });
+  assert.equal(tiedNoId.status, "failed");
+
+  // Missing timestamps and disagreement -> fail closed (failed beats pending beats passed)
+  const missingTimestampsFailed = evaluateRemoteChecks({
+    checkRuns: {
+      available: true,
+      items: [
+        { name: "build", status: "completed", conclusion: "success" },
+        { name: "build", status: "in_progress", conclusion: null },
+        { name: "build", status: "completed", conclusion: "failure" },
+      ],
+    },
+    commitStatus: { available: true, items: [] },
+    requiredChecks: ["build"],
+  });
+  assert.equal(missingTimestampsFailed.status, "failed");
+
+  const missingTimestampsPending = evaluateRemoteChecks({
+    checkRuns: {
+      available: true,
+      items: [
+        { name: "build", status: "completed", conclusion: "success" },
+        { name: "build", status: "in_progress", conclusion: null },
+      ],
+    },
+    commitStatus: { available: true, items: [] },
+    requiredChecks: ["build"],
+  });
+  assert.equal(missingTimestampsPending.status, "pending");
+
+  // Uses startedAt when completedAt is absent (in-progress rerun after old success)
+  const startedAtBeatsOldSuccess = evaluateRemoteChecks({
+    checkRuns: {
+      available: true,
+      items: [
+        {
+          name: "build",
+          status: "completed",
+          conclusion: "success",
+          startedAt: "2026-12-22T01:00:00Z",
+          completedAt: "2026-12-22T01:01:00Z",
+        },
+        {
+          name: "build",
+          status: "in_progress",
+          conclusion: null,
+          startedAt: "2026-12-22T01:05:00Z",
+        },
+      ],
+    },
+    commitStatus: { available: true, items: [] },
+    requiredChecks: ["build"],
+  });
+  assert.equal(startedAtBeatsOldSuccess.status, "pending");
+});

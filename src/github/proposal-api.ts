@@ -1,5 +1,7 @@
+import { createHash } from "node:crypto";
+import { collectEnvSecrets, redactSecrets } from "../diagnostics/failure.js";
 import { validateRepairPath } from "../repair/policy.js";
-import { SHA1_HEX_PATTERN } from "../storage/fs.js";
+import { REPO_PATTERN, SHA1_HEX_PATTERN, SHA256_HEX_PATTERN } from "../storage/fs.js";
 import type { ApiReply, ApiRequest } from "./comment-api.js";
 import type {
   CheckRunResult,
@@ -13,7 +15,6 @@ export const PROPOSAL_BRANCH_PREFIX = "tenet/repair/";
 const MAX_BODY_BYTES = 4 * 1024 * 1024;
 const MAX_CHECK_PAGES = 10;
 const MAX_BRANCH_LENGTH = 200;
-const REPO_PATTERN = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
 const SAFE_BRANCH_PATTERN = /^[A-Za-z0-9._/-]+$/;
 const BASE64_PATTERN = /^(?:[A-Za-z0-9+/]{4})*(?:[A-Za-z0-9+/]{2}==|[A-Za-z0-9+/]{3}=)?$/;
 
@@ -42,6 +43,24 @@ export interface ProposalTreeEntry {
   sha: string;
 }
 
+export interface ProposalTreeNode {
+  path: string;
+  mode: string;
+  type: "blob" | "tree" | "commit";
+  sha: string;
+}
+
+export interface ProposalTreeSnapshot {
+  sha: string;
+  truncated: boolean;
+  entries: ProposalTreeNode[];
+}
+
+export interface ProposalFileContent {
+  bytes: Buffer;
+  sha: string;
+}
+
 /**
  * Restricted GitHub REST client for proposal branches.
  * Uses Git Data / Refs API (create-only non-force POST /git/refs).
@@ -51,6 +70,8 @@ export interface ProposalApi {
   currentPr(): Promise<ProposalPrState>;
   getRef(branch: string): Promise<{ sha: string } | null>;
   getCommit(sha: string): Promise<ProposalCommit>;
+  getFileContent(commitSha: string, path: string): Promise<ProposalFileContent | null>;
+  getTree(treeSha: string): Promise<ProposalTreeSnapshot>;
   createBlob(contentBase64: string): Promise<{ sha: string }>;
   createTree(
     baseTreeSha: string,
@@ -64,6 +85,14 @@ export interface ProposalApi {
   createRef(branch: string, sha: string): Promise<{ sha: string }>;
   readCheckRuns(commitSha: string): Promise<CheckRunResult>;
   readCommitStatus(commitSha: string): Promise<CommitStatusResult>;
+}
+
+/** Compute Git's SHA-1 object ID for a blob containing the given raw bytes. */
+export function gitBlobSha1(bytes: Buffer): string {
+  return createHash("sha1")
+    .update(`blob ${bytes.byteLength}\0`)
+    .update(bytes)
+    .digest("hex");
 }
 
 /** Validate a bare git branch name against strict URL-safe ref rules. */
@@ -101,9 +130,68 @@ export function isTenetProposalBranch(ref: string): boolean {
   return isValidGitBranchName(bare);
 }
 
+function parseTrailers(message: string): Map<string, string> {
+  const trailers = new Map<string, string>();
+  for (const line of message.split(/\r?\n/)) {
+    const match = /^(Tenet-[A-Za-z0-9-]+):\s*(.+)$/.exec(line);
+    if (match && match[1] && match[2]) {
+      trailers.set(match[1], match[2].trim());
+    }
+  }
+  return trailers;
+}
+
+/** Check whether a commit message carries all required Tenet provenance trailers (and optional exact values). */
+export function hasTenetProvenance(
+  message: string,
+  expected?: {
+    investigationId?: string;
+    baseSha?: string;
+    headSha?: string;
+    patchSha256?: string;
+    proposalBranch?: string;
+  },
+): boolean {
+  if (typeof message !== "string" || !message.trim()) return false;
+  const trailers = parseTrailers(message);
+  const investigationId = trailers.get("Tenet-Investigation-Id");
+  const baseSha = trailers.get("Tenet-Base-Sha");
+  const headSha = trailers.get("Tenet-Head-Sha");
+  const patchSha256 = trailers.get("Tenet-Patch-Sha256");
+  const proposalBranch = trailers.get("Tenet-Proposal-Branch");
+  const autoMerge = trailers.get("Tenet-Auto-Merge");
+  if (
+    !investigationId ||
+    !baseSha ||
+    !headSha ||
+    !patchSha256 ||
+    !proposalBranch ||
+    autoMerge !== "false"
+  ) {
+    return false;
+  }
+  if (!SHA1_HEX_PATTERN.test(baseSha) || !SHA1_HEX_PATTERN.test(headSha)) return false;
+  if (!SHA256_HEX_PATTERN.test(patchSha256)) return false;
+  if (!isTenetProposalBranch(proposalBranch)) return false;
+  if (expected?.investigationId !== undefined && investigationId !== expected.investigationId) {
+    return false;
+  }
+  if (expected?.baseSha !== undefined && baseSha !== expected.baseSha) return false;
+  if (expected?.headSha !== undefined && headSha !== expected.headSha) return false;
+  if (expected?.patchSha256 !== undefined && patchSha256 !== expected.patchSha256) return false;
+  if (expected?.proposalBranch !== undefined && proposalBranch !== expected.proposalBranch) {
+    return false;
+  }
+  return true;
+}
+
 function assertProposalBranch(branch: string): string {
   if (!branch.startsWith(PROPOSAL_BRANCH_PREFIX) || !isTenetProposalBranch(branch)) {
-    throw new Error(`Invalid proposal branch: ${JSON.stringify(branch)}`);
+    const safeBranch = redactSecrets(JSON.stringify(branch), {
+      extraSecrets: collectEnvSecrets(),
+      maxBytes: 256,
+    });
+    throw new Error(`Invalid proposal branch: ${safeBranch}`);
   }
   return branch;
 }
@@ -150,6 +238,8 @@ function parseNextLink(
     const url = new URL(match[1]);
     if (
       url.origin !== "https://api.github.com" ||
+      url.username !== "" ||
+      url.password !== "" ||
       url.pathname !== expectedPathname ||
       url.searchParams.get("page") !== String(expectedPage)
     ) {
@@ -158,6 +248,88 @@ function parseNextLink(
     hasNext = true;
   }
   return hasNext;
+}
+
+function readOptionalPositiveId(value: unknown): number | undefined {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1
+    ? value
+    : undefined;
+}
+
+function readOptionalTimestamp(value: unknown): string | undefined {
+  return typeof value === "string" && value.length > 0 ? value : undefined;
+}
+
+async function fetchPaginatedCheckItems<T>(options: {
+  scopedRequest: (method: "GET", path: string) => Promise<ApiReply>;
+  pathname: string;
+  label: string;
+  parsePage: (
+    data: Record<string, unknown>,
+    page: number,
+  ) =>
+    | { ok: true; totalCount: number; items: T[]; overallState?: string }
+    | { ok: false; truncated?: boolean; reason: string };
+}): Promise<{
+  available: boolean;
+  truncated?: boolean;
+  reason?: string;
+  overallState?: string;
+  items: T[];
+}> {
+  const { scopedRequest, pathname, label, parsePage } = options;
+  const items: T[] = [];
+  let overallState: string | undefined;
+  try {
+    for (let page = 1; page <= MAX_CHECK_PAGES; page++) {
+      const reply = await scopedRequest("GET", `${pathname}?per_page=100&page=${page}`);
+      const data = asObject(parseJson(reply, 200));
+      const parsed = parsePage(data, page);
+      if (!parsed.ok) {
+        return {
+          available: false,
+          ...(parsed.truncated ? { truncated: true } : {}),
+          reason: parsed.reason,
+          items: [],
+        };
+      }
+      if (page === 1 && parsed.overallState !== undefined) {
+        overallState = parsed.overallState;
+      }
+      items.push(...parsed.items);
+      const hasNext = parseNextLink(reply.link, pathname, page + 1);
+      if (!hasNext) {
+        if (parsed.totalCount > items.length) {
+          return {
+            available: false,
+            truncated: true,
+            reason: `${label} response is incomplete`,
+            items: [],
+          };
+        }
+        return {
+          available: true,
+          ...(overallState !== undefined ? { overallState } : {}),
+          items,
+        };
+      }
+    }
+    return {
+      available: false,
+      truncated: true,
+      reason: `${label} exceed pagination limit`,
+      items: [],
+    };
+  } catch (error) {
+    const message = error instanceof Error ? error.message : `Failed to read ${label}`;
+    const isLinkError = message.includes("pagination link");
+    return {
+      available: false,
+      ...(isLinkError ? { truncated: true } : {}),
+      reason: message,
+      items: [],
+    };
+  }
 }
 
 /** Create a strictly validated GitHub REST API client for a single repository PR. */
@@ -275,6 +447,87 @@ export function githubProposalApi(
         parents.push(parentSha);
       }
       return { sha: validatedSha, treeSha: tree.sha, parents, message: data.message };
+    },
+
+    async getFileContent(commitSha: string, path: string): Promise<ProposalFileContent | null> {
+      const validatedSha = assertCommitSha(commitSha);
+      const validatedPath = validateRepairPath(path);
+      const encodedPath = validatedPath.split("/").map(encodeURIComponent).join("/");
+      const reply = await scopedRequest(
+        "GET",
+        `${root}/contents/${encodedPath}?ref=${validatedSha}`,
+      );
+      if (reply.status === 404) return null;
+      const data = asObject(parseJson(reply, 200));
+      if (
+        data.type !== "file" ||
+        data.encoding !== "base64" ||
+        data.path !== validatedPath ||
+        typeof data.sha !== "string" ||
+        !SHA1_HEX_PATTERN.test(data.sha) ||
+        typeof data.size !== "number" ||
+        !Number.isSafeInteger(data.size) ||
+        data.size < 0 ||
+        data.size > MAX_BODY_BYTES ||
+        typeof data.content !== "string"
+      ) {
+        throw new Error(`Invalid GitHub file content response for ${validatedPath}`);
+      }
+      const stripped = data.content.replace(/[\r\n]/g, "");
+      if (!BASE64_PATTERN.test(stripped)) {
+        throw new Error(`Invalid base64 content for ${validatedPath}`);
+      }
+      const bytes = Buffer.from(stripped, "base64");
+      if (bytes.byteLength !== data.size) {
+        throw new Error(`File size mismatch for ${validatedPath}`);
+      }
+      if (gitBlobSha1(bytes) !== data.sha) {
+        throw new Error(`File blob SHA mismatch for ${validatedPath}`);
+      }
+      return { bytes, sha: data.sha };
+    },
+
+    async getTree(treeSha: string): Promise<ProposalTreeSnapshot> {
+      const validatedSha = assertCommitSha(treeSha);
+      const data = asObject(
+        parseJson(
+          await scopedRequest("GET", `${root}/git/trees/${validatedSha}?recursive=1`),
+          200,
+        ),
+      );
+      if (
+        data.sha !== validatedSha ||
+        typeof data.truncated !== "boolean" ||
+        !Array.isArray(data.tree)
+      ) {
+        throw new Error("Invalid GitHub tree response");
+      }
+      const entries: ProposalTreeNode[] = [];
+      for (const rawNode of data.tree) {
+        const node = asObject(rawNode);
+        if (
+          typeof node.path !== "string" ||
+          !node.path ||
+          typeof node.mode !== "string" ||
+          !node.mode ||
+          (node.type !== "blob" && node.type !== "tree" && node.type !== "commit") ||
+          typeof node.sha !== "string" ||
+          !SHA1_HEX_PATTERN.test(node.sha)
+        ) {
+          throw new Error("Invalid GitHub tree entry");
+        }
+        entries.push({
+          path: node.path,
+          mode: node.mode,
+          type: node.type,
+          sha: node.sha,
+        });
+      }
+      return {
+        sha: validatedSha,
+        truncated: data.truncated,
+        entries,
+      };
     },
 
     async createBlob(contentBase64: string): Promise<{ sha: string }> {
@@ -401,27 +654,23 @@ export function githubProposalApi(
 
     async readCheckRuns(commitSha: string): Promise<CheckRunResult> {
       const sha = assertCommitSha(commitSha);
-      const pathname = `${root}/commits/${sha}/check-runs`;
-      const items: CheckRunSummary[] = [];
-      try {
-        for (let page = 1; page <= MAX_CHECK_PAGES; page++) {
-          const reply = await scopedRequest("GET", `${pathname}?per_page=100&page=${page}`);
-          const data = asObject(parseJson(reply, 200));
+      return fetchPaginatedCheckItems<CheckRunSummary>({
+        scopedRequest,
+        pathname: `${root}/commits/${sha}/check-runs`,
+        label: "Check-runs",
+        parsePage(data) {
           const totalCount = data.total_count;
           const runs = data.check_runs;
           if (
+            typeof totalCount !== "number" ||
             !Number.isSafeInteger(totalCount) ||
-            (totalCount as number) < 0 ||
+            totalCount < 0 ||
             !Array.isArray(runs) ||
             runs.length > 100
           ) {
-            return {
-              available: false,
-              truncated: true,
-              reason: "Malformed check-runs response",
-              items: [],
-            };
+            return { ok: false, truncated: true, reason: "Malformed check-runs response" };
           }
+          const pageItems: CheckRunSummary[] = [];
           for (const rawRun of runs) {
             const run = asObject(rawRun);
             if (
@@ -430,81 +679,51 @@ export function githubProposalApi(
               typeof run.status !== "string" ||
               !(run.conclusion === null || typeof run.conclusion === "string")
             ) {
-              return {
-                available: false,
-                reason: "Malformed check-run entry",
-                items: [],
-              };
+              return { ok: false, reason: "Malformed check-run entry" };
             }
-            let appSlug: string | undefined;
-            if (run.app && typeof run.app === "object" && !Array.isArray(run.app)) {
-              const slug = (run.app as Record<string, unknown>).slug;
-              if (typeof slug === "string" && slug.length > 0) appSlug = slug;
+            if (run.head_sha !== sha) {
+              return { ok: false, reason: "Check-run head_sha mismatch" };
             }
-            items.push({
+            const id = readOptionalPositiveId(run.id);
+            const startedAt = readOptionalTimestamp(run.started_at);
+            const completedAt = readOptionalTimestamp(run.completed_at);
+            pageItems.push({
               name: run.name,
               status: run.status,
               conclusion: run.conclusion,
-              ...(appSlug ? { appSlug } : {}),
+              ...(id !== undefined ? { id } : {}),
+              ...(startedAt !== undefined ? { startedAt } : {}),
+              ...(completedAt !== undefined ? { completedAt } : {}),
             });
           }
-          const hasNext = parseNextLink(reply.link, pathname, page + 1);
-          if (!hasNext) {
-            if ((totalCount as number) > items.length) {
-              return {
-                available: false,
-                truncated: true,
-                reason: "Check-runs response is incomplete",
-                items: [],
-              };
-            }
-            return { available: true, items };
-          }
-        }
-        return {
-          available: false,
-          truncated: true,
-          reason: "Check-runs exceed pagination limit",
-          items: [],
-        };
-      } catch (error) {
-        const message = error instanceof Error ? error.message : "Failed to read check-runs";
-        const isLinkError = message.includes("pagination link");
-        return {
-          available: false,
-          ...(isLinkError ? { truncated: true } : {}),
-          reason: message,
-          items: [],
-        };
-      }
+          return { ok: true, totalCount, items: pageItems };
+        },
+      });
     },
 
     async readCommitStatus(commitSha: string): Promise<CommitStatusResult> {
       const sha = assertCommitSha(commitSha);
-      const pathname = `${root}/commits/${sha}/status`;
-      const items: CommitStatusEntry[] = [];
-      let overallState: string | undefined;
-      try {
-        for (let page = 1; page <= MAX_CHECK_PAGES; page++) {
-          const reply = await scopedRequest("GET", `${pathname}?per_page=100&page=${page}`);
-          const data = asObject(parseJson(reply, 200));
+      return fetchPaginatedCheckItems<CommitStatusEntry>({
+        scopedRequest,
+        pathname: `${root}/commits/${sha}/status`,
+        label: "Commit statuses",
+        parsePage(data, page) {
           const totalCount = data.total_count;
           const statuses = data.statuses;
           if (
             typeof data.state !== "string" ||
+            typeof totalCount !== "number" ||
             !Number.isSafeInteger(totalCount) ||
-            (totalCount as number) < 0 ||
+            totalCount < 0 ||
             !Array.isArray(statuses) ||
             statuses.length > 100
           ) {
-            return {
-              available: false,
-              truncated: true,
-              reason: "Malformed commit status response",
-              items: [],
-            };
+            return { ok: false, truncated: true, reason: "Malformed commit status response" };
           }
-          if (page === 1) overallState = data.state;
+          if (data.sha !== sha) {
+            return { ok: false, reason: "Commit status sha mismatch" };
+          }
+          const pageItems: CommitStatusEntry[] = [];
           for (const rawEntry of statuses) {
             const entry = asObject(rawEntry);
             if (
@@ -512,53 +731,30 @@ export function githubProposalApi(
               !entry.context ||
               typeof entry.state !== "string"
             ) {
-              return {
-                available: false,
-                reason: "Malformed commit status entry",
-                items: [],
-              };
+              return { ok: false, reason: "Malformed commit status entry" };
             }
-            items.push({
+            const id = readOptionalPositiveId(entry.id);
+            const createdAt = readOptionalTimestamp(entry.created_at);
+            const updatedAt = readOptionalTimestamp(entry.updated_at);
+            pageItems.push({
               context: entry.context,
               state: entry.state,
               ...(typeof entry.description === "string"
                 ? { description: entry.description }
                 : {}),
+              ...(id !== undefined ? { id } : {}),
+              ...(createdAt !== undefined ? { createdAt } : {}),
+              ...(updatedAt !== undefined ? { updatedAt } : {}),
             });
           }
-          const hasNext = parseNextLink(reply.link, pathname, page + 1);
-          if (!hasNext) {
-            if ((totalCount as number) > items.length) {
-              return {
-                available: false,
-                truncated: true,
-                reason: "Commit status response is incomplete",
-                items: [],
-              };
-            }
-            return {
-              available: true,
-              ...(overallState !== undefined ? { overallState } : {}),
-              items,
-            };
-          }
-        }
-        return {
-          available: false,
-          truncated: true,
-          reason: "Commit statuses exceed pagination limit",
-          items: [],
-        };
-      } catch (error) {
-        const message = error instanceof Error ? error.message : "Failed to read commit status";
-        const isLinkError = message.includes("pagination link");
-        return {
-          available: false,
-          ...(isLinkError ? { truncated: true } : {}),
-          reason: message,
-          items: [],
-        };
-      }
+          return {
+            ok: true,
+            totalCount,
+            items: pageItems,
+            ...(page === 1 ? { overallState: data.state } : {}),
+          };
+        },
+      });
     },
   };
 }

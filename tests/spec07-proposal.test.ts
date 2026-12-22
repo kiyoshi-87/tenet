@@ -5,12 +5,18 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import {
+  applyUnifiedDiff,
+  parseUnifiedDiffSections,
+} from "../src/github/apply-patch.js";
+import {
   PROPOSAL_BRANCH_PREFIX,
+  gitBlobSha1,
   githubProposalApi,
   isTenetProposalBranch,
   type ProposalApi,
   type ProposalCommit,
   type ProposalPrState,
+  type ProposalTreeSnapshot,
 } from "../src/github/proposal-api.js";
 import {
   buildProposalCommitMessage,
@@ -20,7 +26,10 @@ import {
   type ProposalPublicationPolicy,
 } from "../src/github/publish-proposal.js";
 import { renderReport, type CommentApi, type ReportInput } from "../src/github/report.js";
-import { listOpenPullRequests } from "../src/monitor/github.js";
+import {
+  isSelfTriggeredPullRequest,
+  listOpenPullRequests,
+} from "../src/monitor/github.js";
 import type { RepairResult } from "../src/repair/repair.js";
 
 const BASE_SHA = "a".repeat(40);
@@ -177,7 +186,7 @@ test("githubProposalApi treats missing or mismatched head.repo as a fork", async
   assert.equal(explicitFork.isFork, true);
 });
 
-test("githubProposalApi paginates check-runs and commit status strictly and fails closed on bad links or truncation", async () => {
+test("githubProposalApi paginates check-runs and commit status strictly and fails closed on bad links, userinfo, SHA mismatch, or truncation", async () => {
   let runCalls = 0;
   const api = githubProposalApi("owner/repo", 5, async (_method, path) => {
     if (path.includes("/check-runs")) {
@@ -189,7 +198,15 @@ test("githubProposalApi paginates check-runs and commit status strictly and fail
           body: JSON.stringify({
             total_count: 2,
             check_runs: [
-              { name: "build", status: "completed", conclusion: "success", app: { slug: "github-actions" } },
+              {
+                id: 1,
+                name: "build",
+                head_sha: COMMIT_SHA,
+                status: "completed",
+                conclusion: "success",
+                started_at: "2026-12-22T01:00:00Z",
+                completed_at: "2026-12-22T01:01:00Z",
+              },
             ],
           }),
         };
@@ -199,7 +216,14 @@ test("githubProposalApi paginates check-runs and commit status strictly and fail
         body: JSON.stringify({
           total_count: 2,
           check_runs: [
-            { name: "SonarCloud Code Analysis", status: "completed", conclusion: "success" },
+            {
+              id: 2,
+              name: "SonarCloud Code Analysis",
+              head_sha: COMMIT_SHA,
+              status: "completed",
+              conclusion: "success",
+              completed_at: "2026-12-22T01:02:00Z",
+            },
           ],
         }),
       };
@@ -207,9 +231,19 @@ test("githubProposalApi paginates check-runs and commit status strictly and fail
     return {
       status: 200,
       body: JSON.stringify({
+        sha: COMMIT_SHA,
         state: "success",
         total_count: 1,
-        statuses: [{ context: "ci/verify", state: "success", description: "ok" }],
+        statuses: [
+          {
+            id: 9,
+            context: "ci/verify",
+            state: "success",
+            description: "ok",
+            created_at: "2026-12-22T01:00:00Z",
+            updated_at: "2026-12-22T01:01:00Z",
+          },
+        ],
       }),
     };
   });
@@ -217,9 +251,13 @@ test("githubProposalApi paginates check-runs and commit status strictly and fail
   const runs = await api.readCheckRuns(COMMIT_SHA);
   assert.equal(runs.available, true);
   assert.equal(runs.items.length, 2);
+  assert.equal(runs.items[0]?.id, 1);
+  assert.equal(runs.items[0]?.completedAt, "2026-12-22T01:01:00Z");
   const statuses = await api.readCommitStatus(COMMIT_SHA);
   assert.equal(statuses.available, true);
   assert.equal(statuses.items.length, 1);
+  assert.equal(statuses.items[0]?.id, 9);
+  assert.equal(statuses.items[0]?.updatedAt, "2026-12-22T01:01:00Z");
 
   const badLinkApi = githubProposalApi("owner/repo", 5, async () => ({
     status: 200,
@@ -230,13 +268,137 @@ test("githubProposalApi paginates check-runs and commit status strictly and fail
   assert.equal(badLink.available, false);
   assert.equal(badLink.truncated, true);
 
+  const userinfoLinkApi = githubProposalApi("owner/repo", 5, async () => ({
+    status: 200,
+    link: `<https://user:pass@api.github.com/repos/owner/repo/commits/${COMMIT_SHA}/check-runs?per_page=100&page=2>; rel="next"`,
+    body: JSON.stringify({ total_count: 2, check_runs: [] }),
+  }));
+  const userinfoLink = await userinfoLinkApi.readCheckRuns(COMMIT_SHA);
+  assert.equal(userinfoLink.available, false);
+  assert.equal(userinfoLink.truncated, true);
+
+  const wrongRunShaApi = githubProposalApi("owner/repo", 5, async () => ({
+    status: 200,
+    body: JSON.stringify({
+      total_count: 1,
+      check_runs: [
+        { name: "build", head_sha: HEAD_SHA, status: "completed", conclusion: "success" },
+      ],
+    }),
+  }));
+  const wrongRunSha = await wrongRunShaApi.readCheckRuns(COMMIT_SHA);
+  assert.equal(wrongRunSha.available, false);
+  assert.match(wrongRunSha.reason ?? "", /head_sha mismatch/);
+
+  const wrongStatusShaApi = githubProposalApi("owner/repo", 5, async () => ({
+    status: 200,
+    body: JSON.stringify({
+      sha: HEAD_SHA,
+      state: "success",
+      total_count: 1,
+      statuses: [{ context: "ci/verify", state: "success" }],
+    }),
+  }));
+  const wrongStatusSha = await wrongStatusShaApi.readCommitStatus(COMMIT_SHA);
+  assert.equal(wrongStatusSha.available, false);
+  assert.match(wrongStatusSha.reason ?? "", /sha mismatch/);
+
   const truncatedCountApi = githubProposalApi("owner/repo", 5, async () => ({
     status: 200,
-    body: JSON.stringify({ total_count: 5, check_runs: [{ name: "build", status: "completed", conclusion: "success" }] }),
+    body: JSON.stringify({
+      total_count: 5,
+      check_runs: [
+        { name: "build", head_sha: COMMIT_SHA, status: "completed", conclusion: "success" },
+      ],
+    }),
   }));
   const truncatedCount = await truncatedCountApi.readCheckRuns(COMMIT_SHA);
   assert.equal(truncatedCount.available, false);
   assert.equal(truncatedCount.truncated, true);
+});
+
+test("githubProposalApi getFileContent, getTree, and redacted branch error validate strictly", async () => {
+  const bytes = Buffer.from("hello world\n", "utf8");
+  const blobSha = gitBlobSha1(bytes);
+  const api = githubProposalApi("owner/repo", 5, async (_method, path) => {
+    if (path.includes("/contents/src/main/java/missing.java")) {
+      return { status: 404, body: '{"message":"Not Found"}' };
+    }
+    if (path.includes("/contents/src/main/java/A.java")) {
+      return {
+        status: 200,
+        body: JSON.stringify({
+          type: "file",
+          encoding: "base64",
+          path: "src/main/java/A.java",
+          sha: blobSha,
+          size: bytes.byteLength,
+          content: `${bytes.toString("base64")}\n`,
+        }),
+      };
+    }
+    if (path.includes("/contents/src/main/java/symlink.java")) {
+      return {
+        status: 200,
+        body: JSON.stringify({
+          type: "symlink",
+          encoding: "base64",
+          path: "src/main/java/symlink.java",
+          sha: blobSha,
+          size: bytes.byteLength,
+          content: bytes.toString("base64"),
+        }),
+      };
+    }
+    if (path.includes("/contents/src/main/java/tampered.java")) {
+      return {
+        status: 200,
+        body: JSON.stringify({
+          type: "file",
+          encoding: "base64",
+          path: "src/main/java/tampered.java",
+          sha: "0".repeat(40),
+          size: bytes.byteLength,
+          content: bytes.toString("base64"),
+        }),
+      };
+    }
+    if (path.includes(`/git/trees/${TREE_SHA}?recursive=1`)) {
+      return {
+        status: 200,
+        body: JSON.stringify({
+          sha: TREE_SHA,
+          truncated: false,
+          tree: [{ path: "src/main/java/A.java", mode: "100644", type: "blob", sha: blobSha }],
+        }),
+      };
+    }
+    throw new Error(`Unexpected path: ${path}`);
+  });
+
+  const file = await api.getFileContent(HEAD_SHA, "src/main/java/A.java");
+  assert.ok(file);
+  assert.equal(file.bytes.equals(bytes), true);
+  assert.equal(file.sha, blobSha);
+  assert.equal(await api.getFileContent(HEAD_SHA, "src/main/java/missing.java"), null);
+  await assert.rejects(() => api.getFileContent(HEAD_SHA, "src/main/java/symlink.java"), /Invalid GitHub file content/);
+  await assert.rejects(() => api.getFileContent(HEAD_SHA, "src/main/java/tampered.java"), /blob SHA mismatch/);
+  await assert.rejects(() => api.getFileContent(HEAD_SHA, "pom.xml"), /src\/main\//);
+  const tree = await api.getTree(TREE_SHA);
+  assert.equal(tree.truncated, false);
+  assert.equal(tree.entries.length, 1);
+
+  // Branch error message redacts embedded secrets
+  const secretToken = "ghp_superSecretBranchToken1234";
+  await assert.rejects(
+    () => api.getRef(`feature/${secretToken}`),
+    (error: unknown) => {
+      assert.ok(error instanceof Error);
+      assert.match(error.message, /Invalid proposal branch/);
+      assert.equal(error.message.includes(secretToken), false);
+      return true;
+    },
+  );
 });
 
 test("renderReport preserves exact output without repairProposal and renders escaped honest proposal status when present", () => {
@@ -413,9 +575,103 @@ test("renderReport preserves exact output without repairProposal and renders esc
       }),
     /Invalid repair proposal/,
   );
+
+  // Reject /compare/... URLs (only /tree/ URLs accepted)
+  assert.throws(
+    () =>
+      renderReport({
+        ...baseReport,
+        repairProposal: {
+          proposalBranch: BRANCH,
+          commitSha: COMMIT_SHA,
+          patchSha256,
+          url: `https://github.com/owner/repo/compare/${HEAD_SHA}...${BRANCH}`,
+          localVerification: "passed",
+          remoteChecks: {
+            status: "pending",
+            qualityGateStatus: "pending",
+            missingChecks: [],
+            failedChecks: [],
+            pendingChecks: [],
+            reasons: [],
+          },
+          autoMerge: false,
+          contributorBranchModified: false,
+        },
+      }),
+    /Invalid repair proposal/,
+  );
+
+  // Reject status "passed" when qualityGateStatus is not passed or check arrays are non-empty
+  for (const badChecks of [
+    { status: "passed" as const, qualityGateStatus: "pending" as const, missingChecks: [], failedChecks: [], pendingChecks: [], reasons: [] },
+    { status: "passed" as const, qualityGateStatus: "passed" as const, missingChecks: ["lint"], failedChecks: [], pendingChecks: [], reasons: [] },
+    { status: "passed" as const, qualityGateStatus: "passed" as const, missingChecks: [], failedChecks: ["build"], pendingChecks: [], reasons: [] },
+    { status: "passed" as const, qualityGateStatus: "passed" as const, missingChecks: [], failedChecks: [], pendingChecks: ["e2e"], reasons: [] },
+  ]) {
+    assert.throws(
+      () =>
+        renderReport({
+          ...baseReport,
+          repairProposal: {
+            proposalBranch: BRANCH,
+            commitSha: COMMIT_SHA,
+            patchSha256,
+            url: proposalUrl,
+            localVerification: "passed",
+            remoteChecks: badChecks,
+            autoMerge: false,
+            contributorBranchModified: false,
+          },
+        }),
+      /Invalid repair proposal/,
+    );
+  }
+
+  // Redact secrets from process.env inside repair proposal lines
+  const envKey = "TENET_TEST_PROPOSAL_API_KEY";
+  const envSecret = "custom-env-secret-value-987654";
+  const previousEnv = process.env[envKey];
+  process.env[envKey] = envSecret;
+  try {
+    const renderedWithEnvSecret = renderReport({
+      ...baseReport,
+      repairProposal: {
+        proposalBranch: BRANCH,
+        commitSha: COMMIT_SHA,
+        patchSha256,
+        url: proposalUrl,
+        localVerification: "passed",
+        remoteChecks: {
+          status: "unavailable",
+          qualityGateStatus: "unavailable",
+          missingChecks: [],
+          failedChecks: [],
+          pendingChecks: [],
+          reasons: [`failed with ${envSecret}`],
+        },
+        autoMerge: false,
+        contributorBranchModified: false,
+      },
+    });
+    assert.equal(renderedWithEnvSecret.includes(envSecret), false);
+    assert.match(renderedWithEnvSecret, /REDACTED/);
+  } finally {
+    if (previousEnv === undefined) delete process.env[envKey];
+    else process.env[envKey] = previousEnv;
+  }
 });
 
-test("listOpenPullRequests skips tenet/repair proposal branches while supporting legacy fixtures without head.ref", async () => {
+test("listOpenPullRequests skips tenet/repair branches and Tenet provenance while supporting legacy fixtures", async () => {
+  const provenanceMessage = buildProposalCommitMessage({
+    repository: "owner/repo",
+    number: 4,
+    investigationId: "inv-4",
+    baseSha: BASE_SHA,
+    headSha: HEAD_SHA,
+    patchSha256: "2".repeat(64),
+    proposalBranch: BRANCH,
+  });
   const rows = await listOpenPullRequests("owner/repo", async () => ({
     status: 200,
     body: JSON.stringify([
@@ -434,16 +690,43 @@ test("listOpenPullRequests skips tenet/repair proposal branches while supporting
         base: { sha: BASE_SHA },
         head: { sha: HEAD_SHA, ref: "feature/user-branch" },
       },
+      {
+        number: 4,
+        state: "open",
+        draft: false,
+        base: { sha: BASE_SHA },
+        head: {
+          sha: HEAD_SHA,
+          ref: "feature/renamed-branch",
+          commit: { message: provenanceMessage },
+        },
+      },
+      {
+        number: 5,
+        state: "open",
+        draft: false,
+        body: provenanceMessage,
+        base: { sha: BASE_SHA },
+        head: { sha: HEAD_SHA, ref: "feature/copied-body" },
+      },
     ]),
   }));
   assert.deepEqual(
     rows.map((row) => row.number),
     [1, 3],
   );
+  assert.equal(isSelfTriggeredPullRequest({ headRef: BRANCH }), true);
+  assert.equal(isSelfTriggeredPullRequest({ headCommitMessage: provenanceMessage }), true);
+  assert.equal(isSelfTriggeredPullRequest({ body: provenanceMessage }), true);
+  assert.equal(isSelfTriggeredPullRequest({ headRef: "feature/normal" }), false);
 });
 
 const SAMPLE_FILE_PATH = "src/main/java/com/example/Shipping.java";
+const SAMPLE_HEAD_FILE_CONTENT = "public class Shipping { boolean free(int total) { return total > 500; } }\n";
 const SAMPLE_FILE_CONTENT = "public class Shipping { boolean free(int total) { return total >= 500; } }\n";
+const UNRELATED_FILE_PATH = "README.md";
+const UNRELATED_FILE_CONTENT = "# Demo\n";
+const PROPOSAL_TREE_SHA = "f".repeat(40);
 const SAMPLE_PATCH = [
   `diff --git a/${SAMPLE_FILE_PATH} b/${SAMPLE_FILE_PATH}`,
   "index 1111111..2222222 100644",
@@ -454,6 +737,53 @@ const SAMPLE_PATCH = [
   "+public class Shipping { boolean free(int total) { return total >= 500; } }",
   "",
 ].join("\n");
+
+test("applyUnifiedDiff applies valid hunks deterministically and fails closed on mismatches or disallowed modes", () => {
+  const sections = parseUnifiedDiffSections(SAMPLE_PATCH, [SAMPLE_FILE_PATH]);
+  const section = sections.get(SAMPLE_FILE_PATH);
+  assert.ok(section);
+  const applied = applyUnifiedDiff(Buffer.from(SAMPLE_HEAD_FILE_CONTENT, "utf8"), section);
+  assert.equal(applied.toString("utf8"), SAMPLE_FILE_CONTENT);
+
+  // Wrong context/removed line fails closed
+  assert.throws(
+    () => applyUnifiedDiff(Buffer.from("different content\n", "utf8"), section),
+    /mismatch/i,
+  );
+
+  // Executable mode in patch index header rejected
+  const execPatch = SAMPLE_PATCH.replace("100644", "100755");
+  assert.throws(() => parseUnifiedDiffSections(execPatch, [SAMPLE_FILE_PATH]), /mode/i);
+
+  // Trailing unexpected hunk / line count mismatch rejected
+  const badCountPatch = `${SAMPLE_PATCH}+extra trailing line\n`;
+  assert.throws(() => parseUnifiedDiffSections(badCountPatch, [SAMPLE_FILE_PATH]), /Unexpected/i);
+
+  // Multi-hunk with no trailing newline preserved/changed accurately
+  const noNewlinePatch = [
+    `diff --git a/${SAMPLE_FILE_PATH} b/${SAMPLE_FILE_PATH}`,
+    "index 1111111..2222222 100644",
+    `--- a/${SAMPLE_FILE_PATH}`,
+    `+++ b/${SAMPLE_FILE_PATH}`,
+    "@@ -1,2 +1,2 @@",
+    " line1",
+    "-line2",
+    "\\ No newline at end of file",
+    "+line2-fixed",
+    "",
+  ].join("\n");
+  const nlSections = parseUnifiedDiffSections(noNewlinePatch, [SAMPLE_FILE_PATH]);
+  const nlSection = nlSections.get(SAMPLE_FILE_PATH);
+  assert.ok(nlSection);
+  assert.equal(
+    applyUnifiedDiff(Buffer.from("line1\nline2", "utf8"), nlSection).toString("utf8"),
+    "line1\nline2-fixed\n",
+  );
+  assert.throws(
+    () => applyUnifiedDiff(Buffer.from("line1\nline2\n", "utf8"), nlSection),
+    /no-newline/i,
+  );
+});
 
 function makeProposalFixture(options?: {
   pr?: Partial<ProposalPrState>;
@@ -478,6 +808,36 @@ function makeProposalFixture(options?: {
   };
 
   const refs = new Map<string, string>();
+  const headBytes = Buffer.from(SAMPLE_HEAD_FILE_CONTENT, "utf8");
+  const repairedBytes = Buffer.from(SAMPLE_FILE_CONTENT, "utf8");
+  const unrelatedBytes = Buffer.from(UNRELATED_FILE_CONTENT, "utf8");
+  const fileContents = new Map<string, Map<string, Buffer>>([
+    [HEAD_SHA, new Map([[SAMPLE_FILE_PATH, headBytes]])],
+  ]);
+  const trees = new Map<string, ProposalTreeSnapshot>([
+    [
+      TREE_SHA,
+      {
+        sha: TREE_SHA,
+        truncated: false,
+        entries: [
+          { path: UNRELATED_FILE_PATH, mode: "100644", type: "blob", sha: gitBlobSha1(unrelatedBytes) },
+          { path: SAMPLE_FILE_PATH, mode: "100644", type: "blob", sha: gitBlobSha1(headBytes) },
+        ],
+      },
+    ],
+    [
+      PROPOSAL_TREE_SHA,
+      {
+        sha: PROPOSAL_TREE_SHA,
+        truncated: false,
+        entries: [
+          { path: UNRELATED_FILE_PATH, mode: "100644", type: "blob", sha: gitBlobSha1(unrelatedBytes) },
+          { path: SAMPLE_FILE_PATH, mode: "100644", type: "blob", sha: gitBlobSha1(repairedBytes) },
+        ],
+      },
+    ],
+  ]);
   const commits = new Map<string, ProposalCommit>([
     [
       HEAD_SHA,
@@ -510,13 +870,23 @@ function makeProposalFixture(options?: {
       if (!commit) throw new Error(`Commit not found: ${sha}`);
       return commit;
     },
+    async getFileContent(commitSha, path) {
+      const bytes = fileContents.get(commitSha)?.get(path);
+      if (!bytes) return null;
+      return { bytes, sha: gitBlobSha1(bytes) };
+    },
+    async getTree(treeSha) {
+      const tree = trees.get(treeSha);
+      if (!tree) throw new Error(`Tree not found: ${treeSha}`);
+      return tree;
+    },
     async createBlob() {
       counts.blobs++;
       return { sha: BLOB_SHA };
     },
     async createTree() {
       counts.trees++;
-      return { sha: TREE_SHA };
+      return { sha: PROPOSAL_TREE_SHA };
     },
     async createCommit({ message, treeSha, parents }) {
       counts.commits++;
@@ -589,7 +959,6 @@ function makeProposalFixture(options?: {
     },
     publishEnabled: true,
     repository: "owner/repo",
-    allowForkWrites: false,
     requiredChecks: ["build"],
     requiredQualityGate: "SonarCloud Code Analysis",
   };
@@ -633,6 +1002,8 @@ function makeProposalFixture(options?: {
     patchPath,
     patchSha256,
     refs,
+    trees,
+    fileContents,
     commits,
     counts,
     checkedShas,
@@ -718,6 +1089,7 @@ test("publishRepairProposal publishes a verified proposal with passing remote ch
     });
     assert.equal(result.action, "created");
     assert.equal(result.ready, true);
+    assert.equal(result.commentLinked, true);
     assert.equal(result.remoteChecks.status, "passed");
     assert.equal(result.autoMerge, false);
     assert.equal(result.contributorBranchModified, false);
@@ -735,9 +1107,13 @@ test("publishRepairProposal publishes a verified proposal with passing remote ch
     assert.equal(intent.phase, "ready");
     assert.equal(intent.attemptId, "att-1");
     assert.equal(receipt.ready, true);
+    assert.equal(receipt.commentLinked, true);
     assert.equal(receipt.autoMerge, false);
     assert.equal(existsSync(join(f.dir, "proposal-blocker.json")), false);
-    assert.match(f.comments[0]!.body, /Remote checks: \*\*passed\*\*/);
+    assert.equal(f.comments.length, 1);
+    const firstComment = f.comments[0];
+    assert.ok(firstComment);
+    assert.match(firstComment.body, /Remote checks: \*\*passed\*\*/);
   } finally {
     f.cleanup();
   }
@@ -774,8 +1150,12 @@ test("publishRepairProposal marks pending, failed, and unavailable remote checks
       });
       assert.equal(result.action, "created");
       assert.equal(result.ready, false);
+      assert.equal(result.commentLinked, true);
       assert.equal(result.remoteChecks.status, mode);
-      assert.match(f.comments[0]!.body, /not verified ready/);
+      assert.equal(f.comments.length, 1);
+      const firstComment = f.comments[0];
+      assert.ok(firstComment);
+      assert.match(firstComment.body, /not verified ready/);
       const receiptRaw = readFileSync(join(f.dir, "proposal-receipt.json"), "utf8");
       assert.equal(receiptRaw.includes("ghp_secret1234567890"), false);
     } finally {
@@ -857,7 +1237,30 @@ test("publishRepairProposal refuses unauthorized, tampered, out-of-scope, secret
       }),
       /secret/i,
     );
-    // Fork PR
+    // Disallowed executable mode on repaired file
+    await assert.rejects(
+      publishRepairProposal({
+        ...baseInput,
+        repairedFiles: [{ path: SAMPLE_FILE_PATH, content: SAMPLE_FILE_CONTENT, mode: "100755" }],
+      }),
+      /100644/i,
+    );
+    // Arbitrary unverified content that does not match patchBytes
+    await assert.rejects(
+      publishRepairProposal({
+        ...baseInput,
+        repairedFiles: [{ path: SAMPLE_FILE_PATH, content: "public class Shipping { boolean free(int total) { return true; } }\n" }],
+      }),
+      /does not match verified patch/i,
+    );
+    // Missing base file at expected head
+    f.fileContents.delete(HEAD_SHA);
+    await assert.rejects(
+      publishRepairProposal(baseInput),
+      /Base file missing/i,
+    );
+    f.fileContents.set(HEAD_SHA, new Map([[SAMPLE_FILE_PATH, Buffer.from(SAMPLE_HEAD_FILE_CONTENT, "utf8")]]));
+    // Fork PR (no allowForkWrites escape hatch)
     f.prState.isFork = true;
     await assert.rejects(publishRepairProposal(baseInput), /fork/i);
     // Branch collision
@@ -1060,14 +1463,189 @@ test("publishRepairProposal reconciles interrupted comment write without duplica
     assert.equal(f.counts.refs, 1);
     assert.equal(f.counts.comments, 1);
     assert.deepEqual(f.checkedShas, [COMMIT_SHA, COMMIT_SHA]);
+    const failedReceipt = JSON.parse(readFileSync(join(f.dir, "proposal-receipt.json"), "utf8"));
+    assert.equal(failedReceipt.commentLinked, false);
+    assert.equal(failedReceipt.ready, false);
+    assert.match(failedReceipt.commentError, /comment response lost/);
+    assert.equal(JSON.parse(readFileSync(join(f.dir, "proposal-intent.json"), "utf8")).phase, "ready");
 
     f.commentApi.create = origCreate;
     const recovered = await publishRepairProposal(input);
     assert.equal(recovered.action, "unchanged");
+    assert.equal(recovered.ready, true);
+    assert.equal(recovered.commentLinked, true);
     assert.equal(recovered.comment?.action, "unchanged");
     assert.equal(f.counts.refs, 1);
     assert.equal(f.counts.comments, 1);
     assert.deepEqual(f.checkedShas, [COMMIT_SHA, COMMIT_SHA, COMMIT_SHA, COMMIT_SHA]);
+    const finalReceipt = JSON.parse(readFileSync(join(f.dir, "proposal-receipt.json"), "utf8"));
+    assert.equal(finalReceipt.commentLinked, true);
+    assert.equal(finalReceipt.ready, true);
+    assert.equal(finalReceipt.commentError, undefined);
+  } finally {
+    f.cleanup();
+  }
+});
+
+test("publishRepairProposal intent-less existing branch reconciliation verifies tree content with zero writes", async () => {
+  const f = makeProposalFixture();
+  try {
+    const branch = proposalBranchName({
+      number: 5,
+      baseSha: BASE_SHA,
+      headSha: HEAD_SHA,
+      patchSha256: f.patchSha256,
+    });
+    const message = buildProposalCommitMessage({
+      repository: "owner/repo",
+      number: 5,
+      investigationId: "inv-7",
+      baseSha: BASE_SHA,
+      headSha: HEAD_SHA,
+      patchSha256: f.patchSha256,
+      proposalBranch: branch,
+    });
+    f.refs.set(branch, COMMIT_SHA);
+    f.commits.set(COMMIT_SHA, {
+      sha: COMMIT_SHA,
+      treeSha: PROPOSAL_TREE_SHA,
+      parents: [HEAD_SHA],
+      message,
+    });
+    const result = await publishRepairProposal({
+      directory: f.dir,
+      repository: "owner/repo",
+      number: 5,
+      baseSha: BASE_SHA,
+      headSha: HEAD_SHA,
+      investigationId: "inv-7",
+      repairResult: f.repairResult,
+      repairedFiles: [{ path: SAMPLE_FILE_PATH, content: SAMPLE_FILE_CONTENT }],
+      policy: f.policy,
+      proposalApi: f.proposalApi,
+    });
+    assert.equal(result.action, "reconciled");
+    assert.equal(result.ready, true);
+    assert.equal(result.commentLinked, false);
+    assert.equal(f.counts.blobs, 0);
+    assert.equal(f.counts.trees, 0);
+    assert.equal(f.counts.commits, 0);
+    assert.equal(f.counts.refs, 0);
+    const receipt = JSON.parse(readFileSync(join(f.dir, "proposal-receipt.json"), "utf8"));
+    assert.equal(receipt.commentLinked, false);
+  } finally {
+    f.cleanup();
+  }
+
+  // Tampered tree (extra modified file or wrong blob or mode flip or truncated tree) fails closed
+  for (const tamper of ["extra", "blob", "mode", "truncated"] as const) {
+    const f2 = makeProposalFixture();
+    try {
+      const branch = proposalBranchName({
+        number: 5,
+        baseSha: BASE_SHA,
+        headSha: HEAD_SHA,
+        patchSha256: f2.patchSha256,
+      });
+      const message = buildProposalCommitMessage({
+        repository: "owner/repo",
+        number: 5,
+        investigationId: "inv-7",
+        baseSha: BASE_SHA,
+        headSha: HEAD_SHA,
+        patchSha256: f2.patchSha256,
+        proposalBranch: branch,
+      });
+      const repairedBytes = Buffer.from(SAMPLE_FILE_CONTENT, "utf8");
+      const unrelatedBytes = Buffer.from(UNRELATED_FILE_CONTENT, "utf8");
+      const entries = [
+        { path: UNRELATED_FILE_PATH, mode: "100644", type: "blob" as const, sha: gitBlobSha1(unrelatedBytes) },
+        {
+          path: SAMPLE_FILE_PATH,
+          mode: tamper === "mode" ? "100755" : "100644",
+          type: "blob" as const,
+          sha: tamper === "blob" ? "0".repeat(40) : gitBlobSha1(repairedBytes),
+        },
+        ...(tamper === "extra"
+          ? [{ path: "pom.xml", mode: "100644", type: "blob" as const, sha: "1".repeat(40) }]
+          : []),
+      ];
+      f2.trees.set(PROPOSAL_TREE_SHA, {
+        sha: PROPOSAL_TREE_SHA,
+        truncated: tamper === "truncated",
+        entries,
+      });
+      f2.refs.set(branch, COMMIT_SHA);
+      f2.commits.set(COMMIT_SHA, {
+        sha: COMMIT_SHA,
+        treeSha: PROPOSAL_TREE_SHA,
+        parents: [HEAD_SHA],
+        message,
+      });
+      await assert.rejects(
+        publishRepairProposal({
+          directory: f2.dir,
+          repository: "owner/repo",
+          number: 5,
+          baseSha: BASE_SHA,
+          headSha: HEAD_SHA,
+          investigationId: "inv-7",
+          repairResult: f2.repairResult,
+          repairedFiles: [{ path: SAMPLE_FILE_PATH, content: SAMPLE_FILE_CONTENT }],
+          policy: f2.policy,
+          proposalApi: f2.proposalApi,
+        }),
+        /truncated|differs|mismatch/i,
+      );
+      assert.equal(f2.counts.refs, 0);
+      assert.equal(existsSync(join(f2.dir, "proposal-blocker.json")), true);
+    } finally {
+      f2.cleanup();
+    }
+  }
+});
+
+test("publishRepairProposal rejects malformed proposal-intent.json allowedFiles and lineage fields", async () => {
+  const f = makeProposalFixture();
+  try {
+    const branch = proposalBranchName({
+      number: 5,
+      baseSha: BASE_SHA,
+      headSha: HEAD_SHA,
+      patchSha256: f.patchSha256,
+    });
+    writeFileSync(
+      join(f.dir, "proposal-intent.json"),
+      JSON.stringify({
+        phase: "pending",
+        repository: "owner/repo",
+        number: 5,
+        investigationId: "inv-7",
+        expectedBase: BASE_SHA,
+        expectedHead: HEAD_SHA,
+        proposalBranch: branch,
+        targetCommitSha: COMMIT_SHA,
+        treeSha: PROPOSAL_TREE_SHA,
+        patchSha256: f.patchSha256,
+        allowedFiles: [123],
+        provenanceMarker: "x",
+      }),
+    );
+    await assert.rejects(
+      publishRepairProposal({
+        directory: f.dir,
+        repository: "owner/repo",
+        number: 5,
+        baseSha: BASE_SHA,
+        headSha: HEAD_SHA,
+        investigationId: "inv-7",
+        repairResult: f.repairResult,
+        repairedFiles: [{ path: SAMPLE_FILE_PATH, content: SAMPLE_FILE_CONTENT }],
+        policy: f.policy,
+        proposalApi: f.proposalApi,
+      }),
+      /identity mismatch/i,
+    );
   } finally {
     f.cleanup();
   }

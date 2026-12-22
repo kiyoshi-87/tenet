@@ -4,13 +4,18 @@ export interface CheckRunSummary {
   name: string;
   status: string;
   conclusion: string | null;
-  appSlug?: string;
+  id?: number;
+  startedAt?: string;
+  completedAt?: string;
 }
 
 export interface CommitStatusEntry {
   context: string;
   state: string;
   description?: string;
+  id?: number;
+  createdAt?: string;
+  updatedAt?: string;
 }
 
 export interface CheckRunResult {
@@ -66,6 +71,46 @@ function worstStatus(a: RemoteCheckStatus, b: RemoteCheckStatus): RemoteCheckSta
   return STATUS_SEVERITY[a] >= STATUS_SEVERITY[b] ? a : b;
 }
 
+function parseTimestampMs(value: string | undefined): number | undefined {
+  if (typeof value !== "string" || !value.trim()) return undefined;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : undefined;
+}
+
+function isValidId(value: number | undefined): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && value >= 1;
+}
+
+/**
+ * Select the latest entry by timestamp (and numeric id tie-breaker).
+ * If any entry lacks a valid timestamp, or if entries remain tied without a
+ * unique highest id, return all contending entries so evaluation fails closed.
+ */
+function selectLatestEntries<T>(
+  entries: readonly T[],
+  getTimestamp: (entry: T) => string | undefined,
+  getId: (entry: T) => number | undefined,
+): T[] {
+  if (entries.length <= 1) return [...entries];
+  const stamped: Array<{ entry: T; ms: number }> = [];
+  for (const entry of entries) {
+    const ms = parseTimestampMs(getTimestamp(entry));
+    if (ms === undefined) return [...entries];
+    stamped.push({ entry, ms });
+  }
+  let maxMs = stamped[0]!.ms;
+  for (let i = 1; i < stamped.length; i++) {
+    if (stamped[i]!.ms > maxMs) maxMs = stamped[i]!.ms;
+  }
+  const latest = stamped.filter((item) => item.ms === maxMs).map((item) => item.entry);
+  if (latest.length <= 1) return latest;
+
+  const ids = latest.map(getId);
+  if (!ids.every(isValidId)) return latest;
+  const maxId = Math.max(...ids);
+  return latest.filter((entry) => getId(entry) === maxId);
+}
+
 function isValidCheckRunResult(value: unknown): value is CheckRunResult {
   if (!value || typeof value !== "object" || Array.isArray(value)) return false;
   const record = value as Record<string, unknown>;
@@ -98,8 +143,16 @@ function evaluateSingleTarget(
   statuses: readonly CommitStatusEntry[],
   sourcesUnavailable: boolean,
 ): { status: RemoteCheckStatus; missing: boolean; reasons: string[] } {
-  const matchingRuns = checkRuns.filter((run) => run.name === name);
-  const matchingStatuses = statuses.filter((entry) => entry.context === name);
+  const matchingRuns = selectLatestEntries(
+    checkRuns.filter((run) => run.name === name),
+    (run) => run.completedAt ?? run.startedAt,
+    (run) => run.id,
+  );
+  const matchingStatuses = selectLatestEntries(
+    statuses.filter((entry) => entry.context === name),
+    (entry) => entry.updatedAt ?? entry.createdAt,
+    (entry) => entry.id,
+  );
   if (matchingRuns.length === 0 && matchingStatuses.length === 0) {
     if (sourcesUnavailable) {
       return {

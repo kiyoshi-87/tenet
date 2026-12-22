@@ -1,27 +1,20 @@
 import { createHash } from "node:crypto";
 import {
-  closeSync,
-  constants,
   existsSync,
-  fstatSync,
-  fsyncSync,
   mkdirSync,
-  openSync,
   readFileSync,
   unlinkSync,
-  writeFileSync,
 } from "node:fs";
 import { join } from "node:path";
 import type { MavenOutcome } from "../contracts/index.js";
 import {
-  acquireFlock,
+  acquireGuardedFileLock,
   durableWrite,
-  isSameRegularFile,
+  REPO_PATTERN,
   SHA1_HEX_PATTERN,
   SHA256_HEX_PATTERN,
-  syncDirectory,
 } from "../storage/fs.js";
-import { redactSecrets } from "../diagnostics/failure.js";
+import { collectEnvSecrets, redactSecrets } from "../diagnostics/failure.js";
 import { FINDING_CLASSIFICATIONS, isValidExecutionPair, type Finding } from "../investigation/investigator.js";
 import { isTenetProposalBranch } from "./proposal-api.js";
 import type { RemoteCheckEvaluation } from "./remote-checks.js";
@@ -105,16 +98,9 @@ const REMOTE_CHECK_STATUSES = new Set(["passed", "pending", "unavailable", "fail
 function isValidProposalUrl(
   url: string,
   repository: string,
-  baseSha: string,
-  headSha: string,
   proposalBranch: string,
 ): boolean {
-  const allowed = [
-    `https://github.com/${repository}/tree/${proposalBranch}`,
-    `https://github.com/${repository}/compare/${baseSha}...${proposalBranch}`,
-    `https://github.com/${repository}/compare/${headSha}...${proposalBranch}`,
-  ];
-  return allowed.includes(url);
+  return url === `https://github.com/${repository}/tree/${proposalBranch}`;
 }
 
 function validateRepairProposal(
@@ -130,8 +116,6 @@ function validateRepairProposal(
     !isValidProposalUrl(
       proposal.url,
       input.repository,
-      input.baseSha,
-      input.headSha,
       proposal.proposalBranch,
     ) ||
     proposal.localVerification !== "passed" ||
@@ -147,7 +131,12 @@ function validateRepairProposal(
     !Array.isArray(proposal.remoteChecks.pendingChecks) ||
     proposal.remoteChecks.pendingChecks.some((item) => typeof item !== "string") ||
     !Array.isArray(proposal.remoteChecks.reasons) ||
-    proposal.remoteChecks.reasons.some((item) => typeof item !== "string")
+    proposal.remoteChecks.reasons.some((item) => typeof item !== "string") ||
+    (proposal.remoteChecks.status === "passed" &&
+      (proposal.remoteChecks.qualityGateStatus !== "passed" ||
+        proposal.remoteChecks.missingChecks.length > 0 ||
+        proposal.remoteChecks.failedChecks.length > 0 ||
+        proposal.remoteChecks.pendingChecks.length > 0))
   ) {
     throw new Error("Invalid repair proposal report");
   }
@@ -197,7 +186,7 @@ function renderRepairProposalLines(
 
 export function renderReport(input: AnyReportInput): string {
   if (
-    !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(input.repository) ||
+    !REPO_PATTERN.test(input.repository) ||
     !Number.isSafeInteger(input.number) ||
     input.number < 1 ||
     !SHA1_HEX_PATTERN.test(input.baseSha) ||
@@ -315,7 +304,14 @@ export function renderReport(input: AnyReportInput): string {
   if (input.repairProposal !== undefined) {
     validateRepairProposal(input.repairProposal, input);
   }
-  const safe = (value: string) => redactSecrets(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/[\\`*_\[\]{}()#!|@]/g, "\\$&").replace(/[\r\n]+/g, " ");
+  const escapeMarkdown = (value: string) => value.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/[\\`*_\[\]{}()#!|@]/g, "\\$&").replace(/[\r\n]+/g, " ");
+  const safe = (value: string) => escapeMarkdown(redactSecrets(value));
+  const safeProposal = input.repairProposal
+    ? (() => {
+        const extraSecrets = collectEnvSecrets();
+        return (value: string) => escapeMarkdown(redactSecrets(value, { extraSecrets }));
+      })()
+    : safe;
   const suite = (value: ReportInput["suiteBase"]) =>
     `exit ${value.code === null ? "unavailable" : value.code}; timeout ${value.timedOut ? "yes" : "no"}`;
   return [
@@ -375,7 +371,7 @@ export function renderReport(input: AnyReportInput): string {
       "Intent relevance and root cause are model assessments; review the cited evidence. Deterministic gates require matching reruns and relevant explicit intent before confirmation.",
     ] : ["These are preliminary execution outcomes, not confirmed regressions. A passing result does not establish full coverage; failing or incompatible tests require investigation and intent evidence. The existing suites and generated tests were run separately."]),
     "Passing selected tests does not prove that no regressions exist. Existing suites and generated tests were run separately.",
-    ...(input.repairProposal ? renderRepairProposalLines(input.repairProposal, safe) : []),
+    ...(input.repairProposal ? renderRepairProposalLines(input.repairProposal, safeProposal) : []),
     "",
     "### Reproduction",
     `Use the pinned revisions above, integrate the head into the base, and inject the identical frozen tests identified by their SHA-256 hashes. In separate restricted containers using \`${input.image}\` and the prepared read-only Maven cache mounted at \`/cache\`, run \`mvn --offline --batch-mode -Dmaven.repo.local=/cache test\` for each revision. Contact the operator for the frozen test bytes and retained local evidence.`,
@@ -397,63 +393,14 @@ type PublicationIntent = {
 
 type RemoteComment = { id: number; authorId: number; body: string };
 
-function acquirePublicationLock(directory: string): {
-  ownsLock(): boolean;
-  requireLock(): void;
-  release(): void;
-} {
-  const lockPath = join(directory, "publication.lock");
-  // The guard is never unlinked: all new publishers lock the same inode. flock
-  // locks the inherited open file description, which remains held by this
-  // process after the helper exits and is released by the kernel on death.
-  // Old publishers know only publication.lock, so keep that lock as well.
-  const guardPath = join(directory, "publication.guard");
-  let guard: number | undefined;
-  let fd: number | undefined;
-  try {
-    guard = openSync(guardPath, constants.O_CREAT | constants.O_RDWR | constants.O_NOFOLLOW, 0o600);
-    if (!isSameRegularFile(guard, guardPath)) throw new Error("Publication guard ownership uncertain");
-    acquireFlock(guard, "Publication locked or guard unavailable; manual reconciliation required");
-    if (!isSameRegularFile(guard, guardPath)) throw new Error("Publication guard ownership uncertain");
-    fsyncSync(guard);
-    syncDirectory(directory);
-    if (existsSync(lockPath)) {
-      // A legacy or partially written lock cannot be attributed to this
-      // protocol and must never be reclaimed automatically.
-      const old = openSync(lockPath, constants.O_RDONLY | constants.O_NOFOLLOW);
-      try {
-        if (!isSameRegularFile(old, lockPath) || fstatSync(old).size !== Buffer.byteLength(PUBLICATION_LOCK_TAG) || readFileSync(old, "utf8") !== PUBLICATION_LOCK_TAG)
-          throw new Error("Publication locked; manual reconciliation required");
-        unlinkSync(lockPath);
-      } finally { closeSync(old); }
-    }
-    fd = openSync(lockPath, "wx", 0o600);
-    writeFileSync(fd, PUBLICATION_LOCK_TAG);
-    fsyncSync(fd);
-    syncDirectory(directory);
-  } catch (error) {
-    if (fd !== undefined) closeSync(fd);
-    if (guard !== undefined) closeSync(guard);
-    throw error;
-  }
-  const lockFd = fd;
-  const guardFd = guard;
-  const ownsLock = () => {
-    try {
-      return isSameRegularFile(lockFd, lockPath) && isSameRegularFile(guardFd, guardPath);
-    } catch { return false; }
-  };
-  return {
-    ownsLock,
-    requireLock() {
-      if (!ownsLock()) throw new Error("Publication lock ownership lost; manual reconciliation required");
-    },
-    release() {
-      try {
-        if (ownsLock()) unlinkSync(lockPath);
-      } finally { closeSync(lockFd); closeSync(guardFd); }
-    },
-  };
+function acquirePublicationLock(directory: string) {
+  return acquireGuardedFileLock({
+    directory,
+    lockName: "publication.lock",
+    guardName: "publication.guard",
+    tag: PUBLICATION_LOCK_TAG,
+    label: "Publication",
+  });
 }
 
 function readPublicationIntent(
