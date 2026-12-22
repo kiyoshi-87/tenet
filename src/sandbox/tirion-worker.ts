@@ -69,11 +69,21 @@ export const executeWorker: WorkerExecutor = (args, timeoutMs) =>
     );
   });
 
-/** Generate only structured test text; no agent tools, host home, or GitHub credentials are exposed. */
-export async function generateWithTirion(
+export interface TirionInvocation {
+  args: string[];
+  work: string;
+  evidenceDirectory: string;
+  timeoutMs: number;
+}
+
+/**
+ * Validate worker configuration, stage an isolated scratch directory, and build
+ * hardened bubblewrap + Tirion arguments with no agent tools or GitHub credentials.
+ */
+export function prepareTirionInvocation(
   input: TirionWorkerOptions,
-  execute: WorkerExecutor = executeWorker,
-): Promise<{ test: FrozenTest; evidenceDirectory: string; stderr: string }> {
+  outputSchema: string,
+): TirionInvocation {
   if (
     !/^[a-zA-Z0-9_-]{1,64}$/.test(input.profile) ||
     !/^[a-zA-Z0-9._-]{1,100}$/.test(input.model)
@@ -209,18 +219,37 @@ export async function generateWithTirion(
     String(Math.floor(input.timeoutMs / 1000)),
     "--ephemeral",
     "--output-schema",
-    schema,
+    outputSchema,
     "--output-last-message",
     "/work/result.json",
     "--prompt",
     "@/work/prompt.txt",
   ];
-  const result = await execute(args, input.timeoutMs + WORKER_LIMITS.timeoutGraceMs);
+  return {
+    args,
+    work,
+    evidenceDirectory,
+    timeoutMs: input.timeoutMs + WORKER_LIMITS.timeoutGraceMs,
+  };
+}
+
+/** Read and parse `/work/result.json` rejecting symlinks, special files, and oversized payloads. */
+export function readWorkerOutputFile(work: string): unknown {
   const file = join(work, "result.json");
   const stat = lstatSync(file);
   if (!stat.isFile() || stat.isSymbolicLink() || stat.size > WORKER_LIMITS.outputFileBytes)
     throw new Error("Invalid worker output file");
-  const output: unknown = JSON.parse(readFileSync(file, "utf8"));
+  return JSON.parse(readFileSync(file, "utf8"));
+}
+
+/** Generate only structured test text; no agent tools, host home, or GitHub credentials are exposed. */
+export async function generateWithTirion(
+  input: TirionWorkerOptions,
+  execute: WorkerExecutor = executeWorker,
+): Promise<{ test: FrozenTest; evidenceDirectory: string; stderr: string }> {
+  const { args, work, evidenceDirectory, timeoutMs } = prepareTirionInvocation(input, schema);
+  const result = await execute(args, timeoutMs);
+  const output: unknown = readWorkerOutputFile(work);
   if (
     !output ||
     typeof output !== "object" ||

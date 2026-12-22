@@ -72,3 +72,17 @@ test('removes the container after an execution error or timeout', async () => {
   assert.equal((await runOfflineMaven(options, async () => ++calls === 1 ? timeout : ok)).timedOut, true);
   assert.equal(calls, 2);
 });
+
+test('supports repaired container role identity and reconciliation', async () => {
+  const identity = { investigationId: 'b1234567-1234-4567-8123-123456789abc', role: 'repaired' as const };
+  const name = `tenet-maven-${identity.investigationId}-repaired`;
+  const calls: string[][] = [];
+  await runOfflineMaven({ ...options, identity }, async (_program, args) => {
+    calls.push(args);
+    return calls.length === 2 ? { ...ok, stdout: `abcdef123456 ${name}\n` } : ok;
+  });
+  assert.ok(calls[0]?.includes(name));
+  assert.ok(calls[0]?.includes('io.tenet.role=repaired'));
+  assert.ok(calls[1]?.includes('label=io.tenet.role=repaired'));
+  assert.deepEqual(calls[2], ['rm', '--force', 'abcdef123456']);
+});
