@@ -58,7 +58,10 @@ export function readInvestigationConfig(env: NodeJS.ProcessEnv, publish: boolean
   if (!Number.isSafeInteger(maxModelCalls) || maxModelCalls < 1 || maxModelCalls > 2) throw new Error("Invalid analyst call limit");
   const worker = { binary, accountFile, profile, model: workerModel, evidenceRoot: dataDirectory, timeoutMs: 120_000 };
   const configurationIdentity = createHash("sha256").update(JSON.stringify({ model, worker, maxModelCalls, analystMaxOutputTokens: ANALYST_MAX_OUTPUT_TOKENS, analystTimeoutMs: ANALYST_TIMEOUT_MS })).digest("hex");
-  const input: PrWorkflowInput = { repository, number, localRepository, dataDirectory, image, cache: seed, cacheType: "bind", dependencySeed: seed, timeoutMs: 120_000, maxScenarios, configurationIdentity };
+  const expectedBase = env.TENET_EXPECTED_BASE_SHA;
+  const expectedHead = env.TENET_EXPECTED_HEAD_SHA;
+  if ((expectedBase !== undefined || expectedHead !== undefined) && (!expectedBase || !expectedHead || !/^[a-f0-9]{40}$/.test(expectedBase) || !/^[a-f0-9]{40}$/.test(expectedHead))) throw new Error("Invalid expected revision");
+  const input: PrWorkflowInput = { repository, number, localRepository, dataDirectory, image, cache: seed, cacheType: "bind", dependencySeed: seed, timeoutMs: 120_000, maxScenarios, configurationIdentity, ...(expectedBase && expectedHead ? { expectedRevision: { baseSha: expectedBase, headSha: expectedHead } } : {}) };
   return { input, directory, model, worker, token, maxModelCalls };
 }
 

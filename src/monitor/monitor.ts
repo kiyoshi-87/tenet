@@ -5,16 +5,22 @@ import { acquireDirectoryGuard } from "../workflow/directory-guard.js";
 import { redactSecrets } from "../diagnostics/failure.js";
 import { stablePrKey } from "../workflow/stable-pr-workflow.js";
 
+export class UncertainWorkError extends Error {}
+
 export type Revision = { number: number; baseSha: string; headSha: string; draft: boolean };
 export type Job = { repository: string; number: number; baseSha: string; headSha: string; key: string; status: "queued" | "running" | "publishing" | "completed" | "blocked" | "superseded"; reason?: string; supersededFrom?: "queued" | "running" | "publishing" };
 type Event = { timestamp: string; type: string; key?: string; reason?: string };
-type State = { version: 1; repository: string; jobs: Job[]; events: Event[] };
+type State = { version: 1; repository: string; jobs: Job[]; events: Event[]; activeKey?: string; reconciliationError?: string };
 export type MonitorOptions = {
   directory: string;
+  coordinationDirectory?: string;
   repository: string;
   list(): Promise<Revision[]>;
-  investigate(job: Job, resume: boolean): Promise<{ status: "completed" | "blocked"; reason?: string }>;
+  timeoutMs?: number;
+  investigate(job: Job, resume: boolean, signal: AbortSignal): Promise<{ status: "completed" | "blocked"; reason?: string }>;
   publish?(job: Job): Promise<void>;
+  /** Must establish that all work left by a prior process has stopped. */
+  reconcile?(job: Job): Promise<void>;
 };
 
 /**
@@ -24,22 +30,41 @@ export type MonitorOptions = {
  * subprocesses or containers after a crash.
  */
 export function createMonitor(options: MonitorOptions) {
+  if (options.timeoutMs !== undefined && (!Number.isSafeInteger(options.timeoutMs) || options.timeoutMs < 1 || options.timeoutMs > 86_400_000)) throw new Error("Invalid investigation timeout");
   const directory = resolve(options.directory);
   mkdirSync(directory, { recursive: true, mode: 0o700 });
-  const guard = acquireDirectoryGuard(join(directory, "monitor"));
+  const coordination = options.coordinationDirectory ? acquireDirectoryGuard(join(resolve(options.coordinationDirectory), ".tenet-monitor")) : undefined;
+  let guard: ReturnType<typeof acquireDirectoryGuard>;
+  try { guard = acquireDirectoryGuard(join(directory, "monitor")); } catch (error) { coordination?.release(); throw error; }
   const path = join(directory, "monitor.json");
   let state: State;
   try {
     state = existsSync(path) ? JSON.parse(readFileSync(path, "utf8")) as State : { version: 1, repository: options.repository, jobs: [], events: [] };
-    if (state.version !== 1 || state.repository.toLowerCase() !== options.repository.toLowerCase() || !Array.isArray(state.jobs) || !Array.isArray(state.events)) throw new Error("Invalid monitor state");
-  } catch (error) { guard.release(); throw error; }
-  const save = () => { guard.assertOwned(); durableWrite(path, JSON.stringify(state)); };
+    if (state.version !== 1 || typeof state.repository !== "string" || state.repository.toLowerCase() !== options.repository.toLowerCase() || !Array.isArray(state.jobs) || !Array.isArray(state.events)) throw new Error("Invalid monitor state");
+    const keys = new Set<string>();
+    for (const job of state.jobs) {
+      try {
+        if (!job || job.repository?.toLowerCase() !== state.repository.toLowerCase() || stablePrKey(job) !== job.key || keys.has(job.key) || !["queued", "running", "publishing", "completed", "blocked", "superseded"].includes(job.status) || (job.supersededFrom !== undefined && !["queued", "running", "publishing"].includes(job.supersededFrom))) throw new Error();
+      } catch { throw new Error("Invalid monitor state job"); }
+      keys.add(job.key);
+    }
+    const running = state.jobs.filter(job => job.status === "running");
+    if (running.length > 1) throw new Error("Invalid monitor state: multiple active investigations");
+    // Older state and a crash immediately after a settled action can both leave
+    // a running job without an active marker. Treat either case as uncertain.
+    if (!state.activeKey && running.length) state.activeKey = running[0]!.key;
+    if ((state.activeKey !== undefined && !keys.has(state.activeKey)) || (state.reconciliationError !== undefined && typeof state.reconciliationError !== "string")) throw new Error("Invalid monitor state recovery");
+  } catch (error) { guard.release(); coordination?.release(); throw error; }
+  const save = () => { coordination?.assertOwned(); guard.assertOwned(); durableWrite(path, JSON.stringify(state)); };
   const event = (type: string, key?: string, reason?: string) => {
     const entry = { timestamp: new Date().toISOString(), type, ...(key ? { key } : {}), ...(reason ? { reason } : {}) };
     state.events.push(entry);
     appendFileSync(join(directory, "monitor-events.jsonl"), JSON.stringify(entry) + "\n", { mode: 0o600 });
   };
   let working = false, closed = false;
+  let recoveryNeeded = !!state.activeKey;
+  let recoveryFailed = false;
+  const attemptedPublications = new Set<string>();
   let polling: Promise<void> | undefined;
   const poll = async () => {
     if (closed) throw new Error("Monitor is closed");
@@ -59,7 +84,10 @@ export function createMonitor(options: MonitorOptions) {
         if (!existing) state.jobs.push({ repository: options.repository, number: revision.number, baseSha: revision.baseSha, headSha: revision.headSha, key, status: "queued" });
         else if (existing.status === "superseded" && existing.supersededFrom === "queued") { existing.status = "queued"; delete existing.supersededFrom; }
       }
-      for (const job of state.jobs) if ((job.status === "queued" || job.status === "running" || job.status === "publishing") && !keys.has(job.key)) { job.supersededFrom = job.status; job.status = "superseded"; }
+      for (const job of state.jobs) if ((job.status === "queued" || job.status === "running" || job.status === "publishing") && !keys.has(job.key)) {
+        if (job.status === "publishing") { job.status = "blocked"; job.reason = "Stale publication requires manual reconciliation"; }
+        else { job.supersededFrom = job.status; job.status = "superseded"; }
+      }
       event("poll"); save();
     })();
     try { await polling; } finally { polling = undefined; }
@@ -70,30 +98,81 @@ export function createMonitor(options: MonitorOptions) {
       if (closed || working) throw new Error("Monitor is busy or closed");
       working = true;
       try {
-        const job = state.jobs.find(j => j.status === "running" || j.status === "publishing") ?? state.jobs.find(j => j.status === "queued");
+        if (recoveryFailed) return;
+        if (recoveryNeeded) {
+          const interrupted = state.jobs.find(j => j.key === state.activeKey);
+          try {
+            if (!interrupted || !options.reconcile) throw new Error("Interrupted work requires process and container reconciliation");
+            await options.reconcile({ ...interrupted });
+            guard.assertOwned();
+            delete state.activeKey; delete state.reconciliationError; recoveryNeeded = false; save();
+          } catch (error) {
+            state.reconciliationError = redactSecrets(error instanceof Error ? error.message : "Reconciliation failed");
+            recoveryFailed = true; event("reconciliation_failed", state.activeKey, state.reconciliationError); save(); return;
+          }
+        }
+        const job = state.jobs.find(j => j.status === "running" || (j.status === "publishing" && !attemptedPublications.has(j.key))) ?? state.jobs.find(j => j.status === "queued");
         if (!job) return;
         const resume = job.status === "running";
         const publishing = job.status === "publishing";
-        if (!publishing) job.status = "running"; event("investigation_started", job.key); save();
+        if (publishing && !options.publish) { job.status = "blocked"; job.reason = "Publication requires reconciliation"; save(); return; }
+        if (!publishing) { job.status = "running"; state.activeKey = job.key; } event("investigation_started", job.key); save();
         try {
-          const result = publishing ? { status: "completed" as const } : await options.investigate({ ...job }, resume);
+          const controller = new AbortController();
+          const timer = !publishing && options.timeoutMs !== undefined ? setTimeout(() => controller.abort(), options.timeoutMs) : undefined;
+          let result: { status: "completed" | "blocked"; reason?: string };
+          try {
+            result = publishing ? { status: "completed" } : await options.investigate({ ...job }, resume, controller.signal);
+          } finally { if (timer) clearTimeout(timer); }
+          if (controller.signal.aborted) result = { status: "blocked", reason: "Investigation timeout reached" };
           guard.assertOwned();
+          if (!publishing) { delete state.activeKey; save(); }
           if ((job as Job).status !== "superseded" && result.status === "completed" && options.publish) {
             // A fresh complete snapshot is required before every publication attempt.
             await poll();
-            if ((job as Job).status !== "superseded") {
-              job.status = "publishing"; save();
+            if ((job as Job).status === "running" || (job as Job).status === "publishing") {
+              job.status = "publishing"; attemptedPublications.add(job.key); save();
               await options.publish({ ...job });
             }
           }
-          if ((job as Job).status !== "superseded") { job.status = result.status; job.reason = result.reason; }
+          if ((job as Job).status === "running" || (job as Job).status === "publishing") { job.status = result.status; job.reason = result.reason; }
         } catch (error) {
-          if ((job as Job).status !== "superseded") { job.status = "blocked"; job.reason = redactSecrets(error instanceof Error ? error.message : "Investigation failed"); }
+          if (error instanceof UncertainWorkError) {
+            state.reconciliationError = redactSecrets(error.message); recoveryNeeded = true; recoveryFailed = true;
+            event("reconciliation_failed", job.key, state.reconciliationError); save(); return;
+          }
+          if ((job as Job).status !== "superseded" && (job as Job).status !== "blocked") { if ((job as Job).status !== "publishing") job.status = "blocked"; job.reason = redactSecrets(error instanceof Error ? error.message : "Investigation failed"); }
         }
-        event("investigation_finished", job.key, job.reason); save();
+        delete state.activeKey; event("investigation_finished", job.key, job.reason); save();
       } finally { working = false; }
     },
+    hasWork() { return !recoveryFailed && (recoveryNeeded || state.jobs.some(j => j.status === "queued" || j.status === "running" || (j.status === "publishing" && !attemptedPublications.has(j.key)))); },
     snapshot() { return structuredClone(state); },
-    close() { if (working || polling) throw new Error("Monitor work is still running"); if (!closed) { closed = true; guard.release(); } },
+    close() { if (working || polling) throw new Error("Monitor work is still running"); if (!closed) { closed = true; try { guard.release(); } finally { coordination?.release(); } } },
   };
+}
+
+/** Poll immediately and periodically while a single worker drains the durable queue. */
+export async function runMonitor(monitor: ReturnType<typeof createMonitor>, options: { intervalMs?: number; signal: AbortSignal }): Promise<void> {
+  const interval = options.intervalMs ?? 120_000;
+  if (!Number.isSafeInteger(interval) || interval < 1 || interval > 3_600_000) throw new Error("Invalid polling interval");
+  const wait = () => new Promise<void>(resolve => {
+    if (options.signal.aborted) return resolve();
+    const timer = setTimeout(done, interval);
+    function done() { clearTimeout(timer); options.signal.removeEventListener("abort", done); resolve(); }
+    options.signal.addEventListener("abort", done, { once: true });
+  });
+  let active: Promise<void> | undefined;
+  const drain = async () => {
+    while (!options.signal.aborted && monitor.hasWork()) await monitor.work();
+  };
+  try {
+    while (!options.signal.aborted) {
+      let fresh = true;
+      try { await monitor.poll(); } catch { fresh = false; /* Retry next interval. */ }
+      if (fresh && !active) active = drain().finally(() => { active = undefined; });
+      await wait();
+    }
+    if (active) await active;
+  } finally { monitor.close(); }
 }
