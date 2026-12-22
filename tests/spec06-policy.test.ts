@@ -6,6 +6,7 @@ import {
   DEFAULT_REPAIR_AUTHORIZATION,
   MAX_ALLOWED_REPAIR_FILES,
   MAX_REPAIR_ATTEMPTS,
+  TestIntegrityError,
   authorizeRepair,
   validateRepairEdits,
   validateRepairPath,
@@ -13,6 +14,10 @@ import {
 } from "../src/repair/policy.js";
 
 const validSig = "a".repeat(64);
+const PRE_SHIFT = {
+  authorizedAt: "2026-01-10T08:00:00Z",
+  shiftStartedAt: "2026-01-10T09:00:00Z",
+};
 
 function confirmedFinding(overrides: Partial<Finding> = {}): Finding {
   return {
@@ -74,6 +79,7 @@ test("defaults to report-only and rejects unauthorized, mismatched, or non-confi
       enabled: true,
       repository: "acme/other",
       allowedFiles: ["src/main/java/com/example/ShippingService.java"],
+      ...PRE_SHIFT,
     },
     repository: "acme/orders",
     finding: confirmedFinding(),
@@ -95,6 +101,7 @@ test("defaults to report-only and rejects unauthorized, mismatched, or non-confi
         enabled: true,
         repository: "acme/orders",
         allowedFiles: ["src/main/java/com/example/ShippingService.java"],
+        ...PRE_SHIFT,
       },
       repository: "acme/orders",
       finding: confirmedFinding({ classification }),
@@ -108,6 +115,7 @@ test("defaults to report-only and rejects unauthorized, mismatched, or non-confi
         enabled: true,
         repository: "acme/orders",
         allowedFiles: ["src/main/java/com/example/ShippingService.java"],
+        ...PRE_SHIFT,
       },
       repository: "acme/orders",
       finding: confirmedFinding({ supportingEvidence: [] }),
@@ -120,6 +128,7 @@ test("defaults to report-only and rejects unauthorized, mismatched, or non-confi
         enabled: true,
         repository: "acme/orders",
         allowedFiles: ["src/main/java/com/example/ShippingService.java"],
+        ...PRE_SHIFT,
       },
       repository: "acme/orders",
       finding: confirmedFinding({
@@ -136,6 +145,7 @@ test("defaults to report-only and rejects unauthorized, mismatched, or non-confi
         enabled: true,
         repository: "acme/orders",
         allowedFiles: ["src/main/java/com/example/ShippingService.java"],
+        ...PRE_SHIFT,
       },
       repository: "acme/orders",
       finding: confirmedFinding(),
@@ -149,6 +159,7 @@ test("defaults to report-only and rejects unauthorized, mismatched, or non-confi
         enabled: true,
         repository: "acme/orders",
         allowedFiles: ["src/main/java/com/example/ShippingService.java"],
+        ...PRE_SHIFT,
       },
       repository: "acme/orders",
       finding: confirmedFinding({
@@ -205,6 +216,7 @@ test("rejects unsafe, test, wildcard, traversal, and oversized allowlists", () =
         enabled: true,
         repository: "acme/orders",
         allowedFiles: [],
+        ...PRE_SHIFT,
       },
       repository: "acme/orders",
       finding: confirmedFinding(),
@@ -220,6 +232,7 @@ test("rejects unsafe, test, wildcard, traversal, and oversized allowlists", () =
           { length: MAX_ALLOWED_REPAIR_FILES + 1 },
           (_, i) => `src/main/java/com/example/Service${i}.java`,
         ),
+        ...PRE_SHIFT,
       },
       repository: "acme/orders",
       finding: confirmedFinding(),
@@ -238,6 +251,7 @@ test("authorizes safe production allowlist and caps maxAttempts at 2", () => {
         "src/main/java/com/example/OrderCalculator.java",
       ],
       maxAttempts: 5,
+      ...PRE_SHIFT,
     },
     repository: "acme/orders",
     finding: confirmedFinding(),
@@ -246,6 +260,8 @@ test("authorizes safe production allowlist and caps maxAttempts at 2", () => {
   assert.equal(result.authorized, true);
   if (!result.authorized) return;
   assert.equal(result.policy.maxAttempts, MAX_REPAIR_ATTEMPTS);
+  assert.equal(result.policy.authorizedAt, PRE_SHIFT.authorizedAt);
+  assert.equal(result.policy.shiftStartedAt, PRE_SHIFT.shiftStartedAt);
   assert.deepEqual(result.policy.allowedFiles, [
     "src/main/java/com/example/OrderCalculator.java",
     "src/main/java/com/example/ShippingService.java",
@@ -258,12 +274,50 @@ test("authorizes safe production allowlist and caps maxAttempts at 2", () => {
         repository: "acme/orders",
         allowedFiles: ["src/main/java/com/example/ShippingService.java"],
         maxAttempts: 0,
+        ...PRE_SHIFT,
       },
       repository: "acme/orders",
       finding: confirmedFinding(),
     }).authorized,
     false,
   );
+});
+
+test("enforces pre-shift ISO-8601 UTC authorization timestamps", () => {
+  const baseAuth = {
+    enabled: true as const,
+    repository: "acme/orders",
+    allowedFiles: ["src/main/java/com/example/ShippingService.java"],
+  };
+
+  for (const timestamps of [
+    {},
+    { authorizedAt: PRE_SHIFT.authorizedAt },
+    { shiftStartedAt: PRE_SHIFT.shiftStartedAt },
+    { authorizedAt: "2026-01-10T10:00:00Z", shiftStartedAt: "2026-01-10T09:00:00Z" },
+    { authorizedAt: "2026-01-10T08:00:00+05:30", shiftStartedAt: "2026-01-10T09:00:00Z" },
+    { authorizedAt: "2026-02-30T08:00:00Z", shiftStartedAt: "2026-03-01T09:00:00Z" },
+    { authorizedAt: "not-a-timestamp", shiftStartedAt: "2026-01-10T09:00:00Z" },
+  ]) {
+    const res = authorizeRepair({
+      authorization: { ...baseAuth, ...timestamps },
+      repository: "acme/orders",
+      finding: confirmedFinding(),
+    });
+    assert.equal(res.authorized, false, `expected rejection for ${JSON.stringify(timestamps)}`);
+  }
+
+  // Exact boundary authorizedAt === shiftStartedAt is valid.
+  const exact = authorizeRepair({
+    authorization: {
+      ...baseAuth,
+      authorizedAt: "2026-01-10T09:00:00.000Z",
+      shiftStartedAt: "2026-01-10T09:00:00.000Z",
+    },
+    repository: "acme/orders",
+    finding: confirmedFinding(),
+  });
+  assert.equal(exact.authorized, true);
 });
 
 test("validates proposed edits and enforces snapshot boundaries", () => {
@@ -350,7 +404,16 @@ test("validates proposed edits and enforces snapshot boundaries", () => {
 
   const deleted: WorkspaceSnapshot = new Map(okAfter);
   deleted.delete("src/test/java/com/example/ShippingTest.java");
-  assert.throws(() => verifySnapshotBoundary(base, deleted, allowed));
+  assert.throws(() => verifySnapshotBoundary(base, deleted, allowed), TestIntegrityError);
+
+  const addedTest: WorkspaceSnapshot = new Map(okAfter);
+  addedTest.set("src/test/java/com/example/NewTest.java", {
+    type: "file",
+    mode: 0o100644,
+    digest: "nt",
+    bytes: Buffer.from("test"),
+  });
+  assert.throws(() => verifySnapshotBoundary(base, addedTest, allowed), TestIntegrityError);
 
   const testEdited: WorkspaceSnapshot = new Map(okAfter);
   testEdited.set("src/test/java/com/example/ShippingTest.java", {
@@ -359,7 +422,7 @@ test("validates proposed edits and enforces snapshot boundaries", () => {
     digest: "t2",
     bytes: Buffer.from("weakened"),
   });
-  assert.throws(() => verifySnapshotBoundary(base, testEdited, allowed));
+  assert.throws(() => verifySnapshotBoundary(base, testEdited, allowed), TestIntegrityError);
 
   const modeChanged: WorkspaceSnapshot = new Map(okAfter);
   modeChanged.set("src/main/java/com/example/ShippingService.java", {

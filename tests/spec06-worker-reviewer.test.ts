@@ -1,10 +1,11 @@
 import { strict as assert } from "node:assert";
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { linkSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { test } from "node:test";
 import { functionModel } from "@future-agi/omega-core/testing";
 import { freezeTest } from "../src/sandbox/frozen-test.js";
+import { readWorkerOutputFile } from "../src/sandbox/tirion-worker.js";
 import {
   buildRepairPrompt,
   proposeRepairWithTirion,
@@ -243,4 +244,133 @@ test("Omega reviewer rejects invalid JSON, bad recommendation, and empty reasoni
     ),
     /no assessment text after reasoning/,
   );
+});
+
+test("buildRepairPrompt redacts env secrets in prose fields and fails safely on secrets in source", async () => {
+  const envSecret = "tenet-env-secret-value-987654";
+  const prev = process.env.TENET_REPAIR_API_KEY;
+  process.env.TENET_REPAIR_API_KEY = envSecret;
+  const { root, options } = setupWorker();
+  try {
+    const prompt = buildRepairPrompt({
+      ...options.promptInput,
+      repository: `acme/orders-${envSecret}`,
+      prTitle: `Title ${envSecret}`,
+      prBody: `Body ${envSecret}`,
+      intentQuotes: [
+        {
+          evidenceRef: `ref:${envSecret}`,
+          quote: `Quote ${envSecret}`,
+          relevance: `Relevance ${envSecret}`,
+        },
+      ],
+      rootCause: `Cause ${envSecret}`,
+      failureSummary: `Summary ${envSecret}`,
+      previousFeedback: `Feedback ${envSecret}`,
+    });
+    assert.ok(!prompt.includes(envSecret));
+    assert.ok(prompt.includes("[REDACTED]"));
+
+    assert.throws(
+      () =>
+        buildRepairPrompt({
+          ...options.promptInput,
+          allowedFiles: [
+            { path: allowedPath, content: `class ShippingService { String k = "${envSecret}"; }\n` },
+          ],
+        }),
+      /potential secret material/,
+    );
+
+    const secretFrozen = freezeTest(
+      frozenTest.path,
+      Buffer.from(`class ShippingRegressionTest { String k = "${envSecret}"; }\n`, "utf8"),
+    );
+    assert.throws(
+      () => buildRepairPrompt({ ...options.promptInput, frozenTest: secretFrozen }),
+      /potential secret material/,
+    );
+
+    const workerResult = await proposeRepairWithTirion(options, async (args) => {
+      const work = args[args.indexOf("/work") - 1]!;
+      writeFileSync(
+        join(work, "result.json"),
+        JSON.stringify({
+          summary: `Fixed with ${envSecret}`,
+          edits: [
+            {
+              path: allowedPath,
+              content: "class ShippingService { boolean free(int t) { return t >= 500; } }\n",
+            },
+          ],
+        }),
+      );
+      return { stdout: "", stderr: `log ${envSecret}` };
+    });
+    assert.ok(!workerResult.summary.includes(envSecret));
+    assert.ok(!workerResult.stderr.includes(envSecret));
+  } finally {
+    if (prev === undefined) delete process.env.TENET_REPAIR_API_KEY;
+    else process.env.TENET_REPAIR_API_KEY = prev;
+    rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("Omega reviewer redacts env secrets in outgoing payload and returned assessment", async () => {
+  const envSecret = "reviewer-env-secret-value-54321";
+  const prev = process.env.TENET_REVIEWER_TOKEN;
+  process.env.TENET_REVIEWER_TOKEN = envSecret;
+  let seenPrompt = "";
+  try {
+    const provider = functionModel({
+      id: "reviewer-env-secret",
+      respond: (req) => {
+        seenPrompt = JSON.stringify(req);
+        return JSON.stringify({
+          recommendation: "approve",
+          rationale: `ok ${envSecret}`,
+          scopeConcerns: [`concern ${envSecret}`],
+          evidenceAssessment: `evidence ${envSecret}`,
+          confidence: 0.9,
+        });
+      },
+    });
+    const assessment = await reviewRepair(
+      {
+        ...reviewInput,
+        prTitle: `PR ${envSecret}`,
+        rootCause: `Root ${envSecret}`,
+        patch: `${reviewInput.patch}+// ${envSecret}\n`,
+      },
+      provider,
+    );
+    assert.ok(!seenPrompt.includes(envSecret));
+    assert.ok(!assessment.rationale.includes(envSecret));
+    assert.ok(!assessment.scopeConcerns[0]?.includes(envSecret));
+    assert.ok(!assessment.evidenceAssessment.includes(envSecret));
+  } finally {
+    if (prev === undefined) delete process.env.TENET_REVIEWER_TOKEN;
+    else process.env.TENET_REVIEWER_TOKEN = prev;
+  }
+});
+
+test("readWorkerOutputFile rejects symlinks and hardlinks safely", () => {
+  const root = mkdtempSync(join(tmpdir(), "tenet-worker-out-"));
+  try {
+    const target = join(root, "target.json");
+    writeFileSync(target, JSON.stringify({ ok: true }));
+
+    symlinkSync(target, join(root, "result.json"));
+    assert.throws(() => readWorkerOutputFile(root));
+
+    rmSync(join(root, "result.json"));
+    linkSync(target, join(root, "result.json"));
+    assert.throws(() => readWorkerOutputFile(root), /Invalid worker output file/);
+
+    rmSync(join(root, "result.json"));
+    writeFileSync(join(root, "result.json"), JSON.stringify({ ok: true }));
+    assert.deepEqual(readWorkerOutputFile(root), { ok: true });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });

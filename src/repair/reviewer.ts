@@ -13,7 +13,7 @@ import {
 } from "@future-agi/omega-core";
 import { withCallBudget } from "@future-agi/omega-core/testing";
 import type { MavenOutcome } from "../contracts/index.js";
-import { redactSecrets } from "../diagnostics/failure.js";
+import { collectEnvSecrets, redactSecrets } from "../diagnostics/failure.js";
 import type { IntentQuote } from "../investigation/investigator.js";
 import { extractResponsesMessageText, measureOutputShape } from "../scenarios/analyst.js";
 
@@ -68,7 +68,7 @@ const isRecord = (v: unknown): v is Record<string, unknown> =>
 const isBoundedText = (v: unknown, max = 4000): v is string =>
   typeof v === "string" && v.trim().length > 0 && Buffer.byteLength(v, "utf8") <= max;
 
-function validateAssessment(value: unknown): ReviewerAssessment {
+function validateAssessment(value: unknown, extraSecrets: readonly string[]): ReviewerAssessment {
   const requiredKeys = [
     "recommendation",
     "rationale",
@@ -106,9 +106,11 @@ function validateAssessment(value: unknown): ReviewerAssessment {
   }
   return {
     recommendation: value.recommendation,
-    rationale: redactSecrets(value.rationale.trim()),
-    scopeConcerns: (value.scopeConcerns as string[]).map((item) => redactSecrets(item.trim())),
-    evidenceAssessment: redactSecrets(value.evidenceAssessment.trim()),
+    rationale: redactSecrets(value.rationale.trim(), { extraSecrets }),
+    scopeConcerns: (value.scopeConcerns as string[]).map((item) =>
+      redactSecrets(item.trim(), { extraSecrets }),
+    ),
+    evidenceAssessment: redactSecrets(value.evidenceAssessment.trim(), { extraSecrets }),
     confidence: value.confidence,
   };
 }
@@ -126,8 +128,32 @@ export async function reviewRepair(
   if (!Number.isSafeInteger(maxModelCalls) || maxModelCalls < 1 || maxModelCalls > 2) {
     throw new Error("Invalid reviewer call limit");
   }
-  const boundedPatch = redactSecrets(input.patch, { maxBytes: 32_768 });
-  const payload = JSON.stringify({ ...input, patch: boundedPatch });
+  const extraSecrets = collectEnvSecrets();
+  const redactField = (value: string) => redactSecrets(value, { extraSecrets, maxBytes: 32_768 });
+  const boundedPatch = redactField(input.patch);
+  const payload = JSON.stringify({
+    ...input,
+    repository: redactField(input.repository),
+    prTitle: redactField(input.prTitle),
+    intentQuotes: input.intentQuotes.map((quote) => ({
+      evidenceRef: redactField(quote.evidenceRef),
+      quote: redactField(quote.quote),
+      relevance: redactField(quote.relevance),
+    })),
+    rootCause: redactField(input.rootCause),
+    failureSignature: redactField(input.failureSignature),
+    failureSummary: redactField(input.failureSummary),
+    allowedFiles: input.allowedFiles.map(redactField),
+    touchedFiles: input.touchedFiles.map(redactField),
+    frozenTestPath: redactField(input.frozenTestPath),
+    existingSuite: {
+      ...input.existingSuite,
+      ...(input.existingSuite.reason !== undefined
+        ? { reason: redactField(input.existingSuite.reason) }
+        : {}),
+    },
+    patch: boundedPatch,
+  });
   if (Buffer.byteLength(payload, "utf8") > 96_000) {
     throw new Error("Reviewer input exceeds limit");
   }
@@ -218,5 +244,5 @@ export async function reviewRepair(
   } catch {
     throw new Error("Invalid reviewer JSON");
   }
-  return validateAssessment(parsed);
+  return validateAssessment(parsed, extraSecrets);
 }

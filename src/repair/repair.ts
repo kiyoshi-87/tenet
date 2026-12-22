@@ -4,14 +4,11 @@ import {
   constants,
   fstatSync,
   ftruncateSync,
-  lstatSync,
   mkdirSync,
   openSync,
-  readdirSync,
-  readFileSync,
   writeFileSync,
 } from "node:fs";
-import { dirname, join } from "node:path";
+import { join } from "node:path";
 import type { ModelProvider } from "@future-agi/omega-core";
 import type {
   FrozenTest,
@@ -21,9 +18,10 @@ import type {
   PreparedRevisions,
   ProcessResult,
 } from "../contracts/index.js";
-import { redactSecrets, redactValue } from "../diagnostics/failure.js";
+import { collectEnvSecrets, redactSecrets, redactValue } from "../diagnostics/failure.js";
 import { prepareRevisions } from "../git/revisions.js";
 import type { Finding } from "../investigation/investigator.js";
+import { materializeFrozenTests, verifyFrozenTests } from "../runner/differential.js";
 import {
   classifyGeneratedTest,
   generatedFailureEvidence,
@@ -31,14 +29,15 @@ import {
 } from "../runner/maven-outcome.js";
 import { runOfflineMaven } from "../runner/maven-runner.js";
 import { restoreFrozenTest } from "../sandbox/frozen-test.js";
-import { compareWorkspaceNames } from "../sandbox/string-order.js";
 import type { TirionWorkerOptions, WorkerExecutor } from "../sandbox/tirion-worker.js";
 import { snapshotWorkspace, type WorkspaceSnapshot } from "../sandbox/workspace-snapshot.js";
-import { durableWrite, isDirectoryNoFollow, openReadNoFollow } from "../storage/fs.js";
-import { buildDeterministicPatch, validatePatchPaths } from "./patch.js";
+import { durableWrite, isDirectoryNoFollow } from "../storage/fs.js";
+import { buildDeterministicPatch } from "./patch.js";
 import {
+  TestIntegrityError,
   authorizeRepair,
   verifySnapshotBoundary,
+  type AuthorizedRepairPolicy,
   type RepairAuthorization,
   type RepairEdit,
 } from "./policy.js";
@@ -47,21 +46,14 @@ import {
   type ReviewerAssessment,
   type ReviewerUsageRecorder,
 } from "./reviewer.js";
+import { verifyExistingSuiteReports, type ExistingSuiteVerification } from "./surefire-suite.js";
 import { proposeRepairWithTirion } from "./worker.js";
 
-export interface RemoteChecksStatus {
-  status: "pending" | "unavailable";
-  reason: string;
-}
+export { verifyExistingSuiteReports, type ExistingSuiteVerification };
 
-export interface ExistingSuiteVerification {
-  passed: boolean;
-  reportCount: number;
-  testCount: number;
-  failureCount: number;
-  errorCount: number;
-  skippedCount: number;
-  reason?: string;
+export interface RemoteChecksStatus {
+  status: "pending" | "unavailable" | "failed";
+  reason: string;
 }
 
 export interface ThreeWayProofResult {
@@ -101,6 +93,10 @@ export interface AuthorizedRepairInput {
   frozenTest: FrozenTest;
   authorization?: RepairAuthorization;
   revisions: PinnedRevisions;
+  currentRevisions?: {
+    baseSha: string;
+    headSha: string;
+  };
   maven: {
     image: string;
     cache: string;
@@ -141,253 +137,34 @@ const DEFAULT_REMOTE_CHECKS: RemoteChecksStatus = {
   reason: "Remote CI/quality gate checks have not been executed for this local repair proposal",
 };
 
-const MAX_XML_BYTES = 4 * 1024 * 1024;
-const NAMED_ENTITIES: Record<string, string> = {
-  amp: "&",
-  lt: "<",
-  gt: ">",
-  quot: '"',
-  apos: "'",
-};
+const MISSING_REVIEWER_REASON =
+  "Independent Omega reviewer provider is required for authorized repair";
 
-function decodeXmlEntities(value: string): string | undefined {
-  if (/&(?!amp;|lt;|gt;|quot;|apos;|#(?:[0-9]+|x[0-9a-fA-F]+);)/.test(value)) return undefined;
-  try {
-    return value.replace(
-      /&(amp|lt|gt|quot|apos|#(?:[0-9]+|x[0-9a-fA-F]+));/g,
-      (_, entity: string) => {
-        const named = NAMED_ENTITIES[entity];
-        if (named !== undefined) return named;
-        const code = entity.startsWith("#x")
-          ? parseInt(entity.slice(2), 16)
-          : parseInt(entity.slice(1), 10);
-        if (
-          !Number.isInteger(code) ||
-          code === 0 ||
-          code > 0x10ffff ||
-          (code >= 0xd800 && code <= 0xdfff)
-        ) {
-          throw new Error("invalid entity");
-        }
-        return String.fromCodePoint(code);
-      },
-    );
-  } catch {
-    return undefined;
-  }
+function isMavenOutputPath(path: string): boolean {
+  if (path === "target" || path.startsWith("target/")) return true;
+  if (path.startsWith("src/") || path.includes("/src/")) return false;
+  return /(?:^|\/)target(?:\/|$)/.test(path);
 }
 
-function parseSingleSurefireXml(xml: string):
-  | { ok: true; tests: number; failures: number; errors: number; skipped: number }
-  | { ok: false; reason: string } {
-  if (/<!DOCTYPE|<!ENTITY/i.test(xml)) {
-    return { ok: false, reason: "Surefire XML contains forbidden DTD or ENTITY declaration" };
-  }
-  const stack: string[] = [];
-  let cursor = 0;
-  let rootCount = 0;
-  let testCount = 0;
-  let expectedTests = 0;
-  let expectedFailures = 0;
-  let expectedErrors = 0;
-  let expectedSkipped = 0;
-  const tokens = /<!--[\s\S]*?-->|<!\[CDATA\[[\s\S]*?\]\]>|<\?xml\s[^?]*\?>|<[^>]*>|[^<]+/g;
-
-  for (const match of xml.matchAll(tokens)) {
-    if (match.index !== cursor) {
-      return { ok: false, reason: "Malformed Surefire XML token" };
-    }
-    const token = match[0];
-    cursor += token.length;
-    if (token.startsWith("<!--") || token.startsWith("<![CDATA[")) {
-      if (!stack.length) return { ok: false, reason: "Unexpected XML node outside root" };
-      continue;
-    }
-    if (token.startsWith("<?xml")) {
-      if (rootCount || stack.length || xml.slice(0, match.index).trim()) {
-        return { ok: false, reason: "Misplaced XML declaration" };
-      }
-      continue;
-    }
-    if (!token.startsWith("<")) {
-      if (decodeXmlEntities(token) === undefined || (!stack.length && token.trim())) {
-        return { ok: false, reason: "Invalid XML text content" };
-      }
-      continue;
-    }
-    if (token.startsWith("</")) {
-      const close = /^<\/([A-Za-z_][\w.:-]*)\s*>$/.exec(token);
-      if (!close || stack.pop() !== close[1]) {
-        return { ok: false, reason: "Mismatched closing tag in Surefire XML" };
-      }
-      continue;
-    }
-    const tag = /^<([A-Za-z_][\w.:-]*)([\s\S]*?)(\/?)>$/.exec(token);
-    const name = tag?.[1];
-    if (!tag || !name) return { ok: false, reason: "Malformed XML tag" };
-    const attrs: Record<string, string> = Object.create(null) as Record<string, string>;
-    let rest = tag[2] ?? "";
-    while (rest.trim()) {
-      const attr = /^\s+([A-Za-z_][\w.:-]*)\s*=\s*(?:"([^"<]*)"|'([^'<]*)')/.exec(rest);
-      const attrName = attr?.[1];
-      const rawValue = attr?.[2] ?? attr?.[3];
-      if (!attr || !attrName || rawValue === undefined || Object.hasOwn(attrs, attrName)) {
-        return { ok: false, reason: "Malformed or duplicate attribute in Surefire XML" };
-      }
-      const value = decodeXmlEntities(rawValue);
-      if (value === undefined) {
-        return { ok: false, reason: "Invalid entity in Surefire XML attribute" };
-      }
-      attrs[attrName] = value;
-      rest = rest.slice(attr[0].length);
-    }
-    const parent = stack.at(-1);
-    if (!parent) {
-      if (++rootCount !== 1 || name !== "testsuite") {
-        return { ok: false, reason: "Surefire XML root must be a single <testsuite>" };
-      }
-      const counts = [attrs.tests, attrs.failures, attrs.errors, attrs.skipped];
-      if (counts.some((v) => v === undefined || !/^\d+$/.test(v))) {
-        return { ok: false, reason: "Surefire <testsuite> missing numeric count attributes" };
-      }
-      expectedTests = Number(attrs.tests);
-      expectedFailures = Number(attrs.failures);
-      expectedErrors = Number(attrs.errors);
-      expectedSkipped = Number(attrs.skipped);
-      if (
-        ![expectedTests, expectedFailures, expectedErrors, expectedSkipped].every(
-          Number.isSafeInteger,
-        )
-      ) {
-        return { ok: false, reason: "Surefire count attribute out of safe integer range" };
-      }
-    } else if (name === "testsuite") {
-      return { ok: false, reason: "Nested <testsuite> is not supported" };
-    }
-    if (name === "testcase") {
-      if (parent !== "testsuite") {
-        return { ok: false, reason: "Invalid <testcase> nesting" };
-      }
-      testCount++;
-    }
-    if (name === "failure" || name === "error" || name === "skipped") {
-      return { ok: false, reason: `Surefire XML reports <${name}>` };
-    }
-    if (!tag[3]) stack.push(name);
-  }
-  if (cursor !== xml.length || rootCount !== 1 || stack.length !== 0) {
-    return { ok: false, reason: "Incomplete Surefire XML document" };
-  }
-  if (testCount !== expectedTests) {
-    return { ok: false, reason: "Surefire XML <testcase> count does not match tests attribute" };
-  }
-  if (expectedFailures > 0 || expectedErrors > 0 || expectedSkipped > 0) {
-    return { ok: false, reason: "Surefire XML reports failures, errors, or skipped tests" };
-  }
-  return {
-    ok: true,
-    tests: expectedTests,
-    failures: expectedFailures,
-    errors: expectedErrors,
-    skipped: expectedSkipped,
-  };
-}
-
-/**
- * Strictly verify all `target/surefire-reports/TEST-*.xml` reports for an existing suite run.
- * Requires exit code 0, no timeout, no symlinks, no DTD/ENTITY, zero failures/errors/skipped,
- * and strictly more than zero executed tests.
- */
-export function verifyExistingSuiteReports(
-  workspace: string,
-  result: ProcessResult,
-): ExistingSuiteVerification {
-  const baseFail = (reason: string): ExistingSuiteVerification => ({
-    passed: false,
-    reportCount: 0,
-    testCount: 0,
-    failureCount: 0,
-    errorCount: 0,
-    skippedCount: 0,
-    reason,
-  });
-  if (result.timedOut) return baseFail("Existing suite execution timed out");
-  if (result.code !== 0) return baseFail(`Existing suite exited with code ${result.code}`);
-
-  let reportsDir = workspace;
-  try {
-    for (const segment of ["target", "surefire-reports"]) {
-      reportsDir = join(reportsDir, segment);
-      if (!isDirectoryNoFollow(reportsDir)) {
-        return baseFail(`Unsafe or missing Surefire directory: ${segment}`);
-      }
-    }
-  } catch {
-    return baseFail("Missing target/surefire-reports directory");
-  }
-
-  let reportFiles: string[];
-  try {
-    reportFiles = readdirSync(reportsDir)
-      .filter((name) => name.startsWith("TEST-") && name.endsWith(".xml"))
-      .sort(compareWorkspaceNames);
-  } catch {
-    return baseFail("Cannot list target/surefire-reports directory");
-  }
-  if (reportFiles.length === 0) {
-    return baseFail("No Surefire TEST-*.xml reports produced");
-  }
-
-  let totalTests = 0;
-  for (const name of reportFiles) {
-    const filePath = join(reportsDir, name);
-    try {
-      const info = lstatSync(filePath);
-      if (!info.isFile() || info.isSymbolicLink() || info.nlink !== 1 || info.size > MAX_XML_BYTES) {
-        return baseFail(`Unsafe or oversized Surefire report: ${name}`);
-      }
-      const fd = openReadNoFollow(filePath);
-      let xml: string;
-      try {
-        const opened = fstatSync(fd);
-        if (!opened.isFile() || opened.ino !== info.ino || opened.dev !== info.dev || opened.nlink !== 1) {
-          return baseFail(`Surefire report changed while reading: ${name}`);
-        }
-        xml = readFileSync(fd, "utf8");
-      } finally {
-        closeSync(fd);
-      }
-      const parsed = parseSingleSurefireXml(xml);
-      if (!parsed.ok) return baseFail(`${name}: ${parsed.reason}`);
-      totalTests += parsed.tests;
-    } catch {
-      return baseFail(`Failed to read Surefire report safely: ${name}`);
-    }
-  }
-  if (totalTests < 1) {
-    return baseFail("Existing suite executed zero tests");
-  }
-  return {
-    passed: true,
-    reportCount: reportFiles.length,
-    testCount: totalTests,
-    failureCount: 0,
-    errorCount: 0,
-    skippedCount: 0,
-  };
+function isTestPath(path: string): boolean {
+  return path.startsWith("src/test/") || path.includes("/src/test/");
 }
 
 function applyEditsSafely(workspace: string, edits: readonly RepairEdit[]): void {
   for (const edit of edits) {
     let parent = workspace;
     const parts = edit.path.split("/");
+    const fileName = parts.at(-1);
+    if (!fileName) {
+      throw new Error(`Invalid repair target path: ${edit.path}`);
+    }
     for (const part of parts.slice(0, -1)) {
       parent = join(parent, part);
       if (!isDirectoryNoFollow(parent)) {
         throw new Error(`Unsafe parent directory for repair edit: ${edit.path}`);
       }
     }
-    const target = join(parent, parts.at(-1)!);
+    const target = join(parent, fileName);
     const fd = openSync(target, constants.O_WRONLY | constants.O_NOFOLLOW);
     try {
       const info = fstatSync(fd);
@@ -402,59 +179,36 @@ function applyEditsSafely(workspace: string, edits: readonly RepairEdit[]): void
   }
 }
 
-function materializeFrozenTest(root: string, artifact: FrozenTest): void {
-  const bytes = restoreFrozenTest(artifact);
-  let current = root;
-  for (const part of dirname(artifact.path).split("/")) {
-    current = join(current, part);
-    try {
-      mkdirSync(current);
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-    }
-    if (!isDirectoryNoFollow(current)) {
-      throw new Error(`Unsafe frozen test directory: ${artifact.path}`);
-    }
-  }
-  const fd = openSync(
-    join(root, artifact.path),
-    constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW,
-    0o644,
-  );
+function verifyFrozenTestBytes(artifact: FrozenTest): void {
   try {
-    writeFileSync(fd, bytes);
-  } finally {
-    closeSync(fd);
+    restoreFrozenTest(artifact);
+  } catch (error) {
+    throw new TestIntegrityError(error instanceof Error ? error.message : String(error));
   }
 }
 
-function verifyFrozenTestUnchanged(root: string, artifact: FrozenTest): void {
-  const expected = restoreFrozenTest(artifact);
-  let current = root;
-  for (const part of dirname(artifact.path).split("/")) {
-    current = join(current, part);
-    if (!isDirectoryNoFollow(current)) {
-      throw new Error(`Frozen test directory changed: ${artifact.path}`);
-    }
-  }
-  const fd = openReadNoFollow(join(root, artifact.path));
+function materializeSingleFrozenTest(root: string, artifact: FrozenTest): void {
   try {
-    const actual = readFileSync(fd);
-    if (!actual.equals(expected)) {
-      throw new Error(`Frozen test changed: ${artifact.path}`);
-    }
-  } finally {
-    closeSync(fd);
+    materializeFrozenTests(root, [artifact]);
+  } catch (error) {
+    throw new TestIntegrityError(error instanceof Error ? error.message : String(error));
   }
 }
 
-function verifyTestTreeIntact(
+function verifySingleFrozenTest(root: string, artifact: FrozenTest): void {
+  try {
+    verifyFrozenTests(root, [artifact]);
+  } catch (error) {
+    throw new TestIntegrityError(error instanceof Error ? error.message : String(error));
+  }
+}
+
+function verifyWorkspaceIntactAfterMaven(
   before: WorkspaceSnapshot,
   after: WorkspaceSnapshot,
-  allowedAddedPaths: ReadonlySet<string> = new Set(),
 ): void {
   for (const [path, oldEntry] of before) {
-    if (!path.startsWith("src/test/") && !path.includes("/src/test/")) continue;
+    if (isMavenOutputPath(path)) continue;
     const current = after.get(path);
     if (
       !current ||
@@ -462,40 +216,474 @@ function verifyTestTreeIntact(
       current.mode !== oldEntry.mode ||
       current.digest !== oldEntry.digest
     ) {
-      throw new Error(`Test file modified during repair: ${path}`);
+      if (isTestPath(path)) {
+        throw new TestIntegrityError(`Test file modified during repair: ${path}`);
+      }
+      throw new Error(`Workspace file modified during Maven execution: ${path}`);
     }
   }
   for (const path of after.keys()) {
-    if (
-      (path.startsWith("src/test/") || path.includes("/src/test/")) &&
-      !before.has(path) &&
-      !allowedAddedPaths.has(path)
-    ) {
-      throw new Error(`Unexpected test file added during repair: ${path}`);
+    if (isMavenOutputPath(path) || before.has(path)) continue;
+    if (isTestPath(path)) {
+      throw new TestIntegrityError(`Unexpected test file added during repair: ${path}`);
     }
+    throw new Error(`Unexpected workspace file added during Maven execution: ${path}`);
   }
 }
 
-function persistJson(path: string, value: unknown): void {
-  durableWrite(path, JSON.stringify(redactValue(value), null, 2) + "\n");
+function assertPreparedRevisionsMatch(prepared: PreparedRevisions, expected: PinnedRevisions): void {
+  if (prepared.baseSha !== expected.baseSha || prepared.headSha !== expected.headSha) {
+    throw new Error(
+      `Stale prepared revisions: expected base ${expected.baseSha} / head ${expected.headSha}, got base ${prepared.baseSha} / head ${prepared.headSha}`,
+    );
+  }
 }
 
-function sanitizeReasons(reasons: readonly string[]): string[] {
-  return reasons.map((reason) => redactSecrets(reason));
+function getProofFailureReason(
+  baseOutcome: MavenOutcome,
+  candOutcome: MavenOutcome,
+  signatureMatched: boolean,
+  repairedOutcome: MavenOutcome,
+): string | undefined {
+  if (baseOutcome !== "passed") {
+    return `Frozen test did not pass base (got ${baseOutcome})`;
+  }
+  if (candOutcome !== "test_failure") {
+    return `Frozen test did not fail original candidate (got ${candOutcome})`;
+  }
+  if (!signatureMatched) {
+    return "Original candidate failure signature did not match confirmed finding";
+  }
+  if (repairedOutcome !== "passed") {
+    return `Frozen test did not pass repaired candidate (got ${repairedOutcome})`;
+  }
+  return undefined;
+}
+
+function persistJson(path: string, value: unknown, extraSecrets: readonly string[]): void {
+  durableWrite(path, JSON.stringify(redactValue(value, { extraSecrets }), null, 2) + "\n");
+}
+
+interface MavenSettings {
+  image: string;
+  cache: string;
+  cacheType?: "bind" | "volume";
+  timeoutMs: number;
+}
+
+async function runProofWorkspace(
+  workspace: string,
+  frozenTest: FrozenTest,
+  mavenSettings: MavenSettings,
+  identity: { investigationId: string; role: "base" | "candidate" | "repaired" },
+  executeMaven: MavenExecutor,
+): Promise<ProcessResult> {
+  const beforeMaven = snapshotWorkspace(workspace);
+  const execResult = await executeMaven({
+    ...mavenSettings,
+    workspace,
+    identity,
+  });
+  verifySingleFrozenTest(workspace, frozenTest);
+  const afterMaven = snapshotWorkspace(workspace);
+  verifyWorkspaceIntactAfterMaven(beforeMaven, afterMaven);
+  return execResult;
+}
+
+async function runThreeWayProof(params: {
+  input: AuthorizedRepairInput;
+  repairedCandidate: string;
+  expectedFailureSignature: string;
+  investigationId: string;
+  mavenSettings: MavenSettings;
+  prepareWorkspace: (input: PinnedRevisions) => PreparedRevisions;
+  executeMaven: MavenExecutor;
+}): Promise<ThreeWayProofResult> {
+  const {
+    input,
+    repairedCandidate,
+    expectedFailureSignature,
+    investigationId,
+    mavenSettings,
+    prepareWorkspace,
+    executeMaven,
+  } = params;
+  const proofRevs = prepareWorkspace(input.revisions);
+  assertPreparedRevisionsMatch(proofRevs, input.revisions);
+  for (const workspace of [proofRevs.base, proofRevs.candidate, repairedCandidate]) {
+    rejectExistingGeneratedReport(workspace, input.frozenTest.path);
+    materializeSingleFrozenTest(workspace, input.frozenTest);
+    verifySingleFrozenTest(workspace, input.frozenTest);
+  }
+
+  const baseExec = await runProofWorkspace(
+    proofRevs.base,
+    input.frozenTest,
+    mavenSettings,
+    { investigationId, role: "base" },
+    executeMaven,
+  );
+  const baseOutcome = classifyGeneratedTest(proofRevs.base, input.frozenTest.path, baseExec);
+
+  const candExec = await runProofWorkspace(
+    proofRevs.candidate,
+    input.frozenTest,
+    mavenSettings,
+    { investigationId, role: "candidate" },
+    executeMaven,
+  );
+  const candOutcome = classifyGeneratedTest(proofRevs.candidate, input.frozenTest.path, candExec);
+  const candEvidence =
+    candOutcome === "test_failure"
+      ? generatedFailureEvidence(proofRevs.candidate, input.frozenTest.path, candExec)
+      : undefined;
+
+  const repairedExec = await runProofWorkspace(
+    repairedCandidate,
+    input.frozenTest,
+    mavenSettings,
+    { investigationId, role: "repaired" },
+    executeMaven,
+  );
+  const repairedOutcome = classifyGeneratedTest(
+    repairedCandidate,
+    input.frozenTest.path,
+    repairedExec,
+  );
+
+  const signatureMatched =
+    candEvidence?.signature !== undefined && candEvidence.signature === expectedFailureSignature;
+  const proofReason = getProofFailureReason(
+    baseOutcome,
+    candOutcome,
+    signatureMatched,
+    repairedOutcome,
+  );
+  return {
+    passed: proofReason === undefined,
+    base: baseOutcome,
+    originalCandidate: candOutcome,
+    repairedCandidate: repairedOutcome,
+    expectedFailureSignature,
+    ...(candEvidence?.signature ? { observedCandidateSignature: candEvidence.signature } : {}),
+    signatureMatched,
+    ...(proofReason ? { reason: proofReason } : {}),
+  };
+}
+
+async function runExistingSuiteVerification(params: {
+  input: AuthorizedRepairInput;
+  policy: AuthorizedRepairPolicy;
+  edits: readonly RepairEdit[];
+  investigationId: string;
+  mavenSettings: MavenSettings;
+  prepareWorkspace: (input: PinnedRevisions) => PreparedRevisions;
+  executeMaven: MavenExecutor;
+}): Promise<ExistingSuiteVerification> {
+  const { input, policy, edits, investigationId, mavenSettings, prepareWorkspace, executeMaven } =
+    params;
+  const suiteRevs = prepareWorkspace(input.revisions);
+  assertPreparedRevisionsMatch(suiteRevs, input.revisions);
+  const suiteBefore = snapshotWorkspace(suiteRevs.candidate);
+  applyEditsSafely(suiteRevs.candidate, edits);
+  const suiteAfterEdits = snapshotWorkspace(suiteRevs.candidate);
+  verifySnapshotBoundary(suiteBefore, suiteAfterEdits, policy.allowedFiles);
+  const suiteExec = await executeMaven({
+    ...mavenSettings,
+    workspace: suiteRevs.candidate,
+    identity: { investigationId, role: "repaired" },
+  });
+  const suiteAfterMaven = snapshotWorkspace(suiteRevs.candidate);
+  verifyWorkspaceIntactAfterMaven(suiteAfterEdits, suiteAfterMaven);
+  return verifyExistingSuiteReports(suiteRevs.candidate, suiteExec);
+}
+
+interface AttemptOutcome {
+  record: RepairAttemptRecord;
+  stopReason?: "frozen_test_invalid" | "reviewer_incomplete";
+}
+
+async function runRepairAttempt(params: {
+  attempt: number;
+  input: AuthorizedRepairInput;
+  policy: AuthorizedRepairPolicy;
+  expectedFailureSignature: string;
+  investigationId: string;
+  previousFeedback?: string;
+  extraSecrets: readonly string[];
+  deps: {
+    executeWorker?: WorkerExecutor;
+    executeMaven: MavenExecutor;
+    prepareWorkspace: (input: PinnedRevisions) => PreparedRevisions;
+    recordUsage?: ReviewerUsageRecorder;
+  };
+}): Promise<AttemptOutcome> {
+  const {
+    attempt,
+    input,
+    policy,
+    expectedFailureSignature,
+    investigationId,
+    previousFeedback,
+    extraSecrets,
+    deps,
+  } = params;
+  const redact = (value: string, maxBytes?: number) =>
+    redactSecrets(value, { extraSecrets, ...(maxBytes !== undefined ? { maxBytes } : {}) });
+
+  const failureReasons: string[] = [];
+  const record: RepairAttemptRecord = {
+    attempt,
+    changedFiles: [],
+    patchValid: false,
+    testsPreserved: true,
+    scopeValid: false,
+    deterministicPassed: false,
+    failureReasons,
+  };
+  let patchForReview: string | undefined;
+  let frozenTestInvalid = false;
+
+  try {
+    try {
+      verifyFrozenTestBytes(input.frozenTest);
+    } catch (error) {
+      frozenTestInvalid = true;
+      throw error;
+    }
+    const repairedRevs = deps.prepareWorkspace(input.revisions);
+    assertPreparedRevisionsMatch(repairedRevs, input.revisions);
+    const beforeSnapshot = snapshotWorkspace(repairedRevs.candidate);
+    const existingPaths = new Set(beforeSnapshot.keys());
+    const allowedContents = policy.allowedFiles.map((path) => {
+      const entry = beforeSnapshot.get(path);
+      if (!entry || entry.type !== "file" || !entry.bytes) {
+        throw new Error(`Allowed repair file missing or not a regular file: ${path}`);
+      }
+      return { path, content: entry.bytes.toString("utf8") };
+    });
+
+    const workerOutput = await proposeRepairWithTirion(
+      {
+        ...input.worker,
+        promptInput: {
+          repository: input.repository,
+          prTitle: input.prTitle,
+          prBody: input.prBody,
+          intentQuotes: input.finding.supportingEvidence,
+          rootCause: input.finding.rootCause,
+          failureSummary: input.finding.outcome.failureSummary ?? input.finding.rootCause,
+          frozenTest: input.frozenTest,
+          allowedFiles: allowedContents,
+          attempt,
+          maxAttempts: policy.maxAttempts,
+          ...(previousFeedback ? { previousFeedback } : {}),
+        },
+        allowedFiles: policy.allowedFiles,
+        existingPaths,
+      },
+      deps.executeWorker,
+    );
+    record.workerSummary = redact(workerOutput.summary);
+
+    applyEditsSafely(repairedRevs.candidate, workerOutput.edits);
+    const afterSnapshot = snapshotWorkspace(repairedRevs.candidate);
+    const boundary = verifySnapshotBoundary(
+      beforeSnapshot,
+      afterSnapshot,
+      policy.allowedFiles,
+      new Set([input.frozenTest.path]),
+    );
+    record.changedFiles = boundary.changedFiles;
+    if (boundary.changedFiles.length === 0) {
+      throw new Error("Repair produced no changes to allowed files");
+    }
+    record.scopeValid = true;
+
+    const builtPatch = buildDeterministicPatch({
+      before: beforeSnapshot,
+      after: afterSnapshot,
+      allowedFiles: policy.allowedFiles,
+      changedFiles: boundary.changedFiles,
+    });
+    const patchMaxBytes = Buffer.byteLength(builtPatch.patch, "utf8") + 1024;
+    const redactedPatch = redact(builtPatch.patch, patchMaxBytes);
+    const patchContainsSecret = redactedPatch !== builtPatch.patch;
+    const patchPath = join(input.artifactDirectory, `attempt-${attempt}.patch`);
+    durableWrite(patchPath, redactedPatch);
+    record.patchPath = patchPath;
+    if (patchContainsSecret) {
+      failureReasons.push("Repair patch contains potential secret material");
+      record.patchValid = false;
+    } else {
+      record.patchSha256 = builtPatch.sha256;
+      record.patchValid = true;
+    }
+    patchForReview = redactedPatch;
+
+    const mavenSettings: MavenSettings = {
+      image: input.maven.image,
+      cache: input.maven.cache,
+      cacheType: input.maven.cacheType,
+      timeoutMs: input.maven.timeoutMs,
+    };
+
+    const proof = await runThreeWayProof({
+      input,
+      repairedCandidate: repairedRevs.candidate,
+      expectedFailureSignature,
+      investigationId,
+      mavenSettings,
+      prepareWorkspace: deps.prepareWorkspace,
+      executeMaven: deps.executeMaven,
+    });
+    record.threeWayProof = proof;
+    if (proof.reason) failureReasons.push(proof.reason);
+
+    const suiteResult = await runExistingSuiteVerification({
+      input,
+      policy,
+      edits: workerOutput.edits,
+      investigationId,
+      mavenSettings,
+      prepareWorkspace: deps.prepareWorkspace,
+      executeMaven: deps.executeMaven,
+    });
+    record.existingSuite = suiteResult;
+    if (!suiteResult.passed) {
+      failureReasons.push(suiteResult.reason ?? "Existing suite verification failed");
+    }
+
+    if (!input.reviewerProvider) {
+      record.reviewerError = MISSING_REVIEWER_REASON;
+    } else if (patchForReview) {
+      try {
+        record.reviewer = await reviewRepair(
+          {
+            repository: input.repository,
+            prTitle: input.prTitle,
+            intentQuotes: input.finding.supportingEvidence,
+            rootCause: input.finding.rootCause,
+            failureSignature: expectedFailureSignature,
+            failureSummary: input.finding.outcome.failureSummary ?? input.finding.rootCause,
+            allowedFiles: policy.allowedFiles,
+            touchedFiles: record.changedFiles,
+            patch: patchForReview,
+            frozenTestPath: input.frozenTest.path,
+            frozenTestSha256: input.frozenTest.sha256,
+            threeWayProof: {
+              base: proof.base,
+              originalCandidate: proof.originalCandidate,
+              repairedCandidate: proof.repairedCandidate,
+              signatureMatched: proof.signatureMatched,
+            },
+            existingSuite: suiteResult,
+            attempt,
+          },
+          input.reviewerProvider,
+          deps.recordUsage,
+        );
+      } catch (reviewError) {
+        record.reviewerError = redact(
+          reviewError instanceof Error ? reviewError.message : String(reviewError),
+        );
+      }
+    }
+  } catch (error) {
+    if (error instanceof TestIntegrityError) {
+      record.testsPreserved = false;
+    }
+    failureReasons.push(redact(error instanceof Error ? error.message : String(error)));
+  }
+
+  record.failureReasons = failureReasons.map((reason) => redact(reason));
+  record.deterministicPassed =
+    record.scopeValid &&
+    record.testsPreserved &&
+    record.patchValid &&
+    record.threeWayProof?.passed === true &&
+    record.existingSuite?.passed === true &&
+    record.failureReasons.length === 0;
+
+  const attemptPath = join(input.artifactDirectory, `attempt-${attempt}.json`);
+  record.artifactPath = attemptPath;
+  persistJson(attemptPath, record, extraSecrets);
+
+  if (frozenTestInvalid) {
+    return { record, stopReason: "frozen_test_invalid" };
+  }
+  if (record.deterministicPassed && (!record.reviewer || record.reviewerError)) {
+    return { record, stopReason: "reviewer_incomplete" };
+  }
+  return { record };
+}
+
+function finalizeRepair(params: {
+  investigationId: string;
+  remoteChecks: RemoteChecksStatus;
+  attempts: RepairAttemptRecord[];
+  winningRecord?: RepairAttemptRecord;
+  summaryPath: string;
+  extraSecrets: readonly string[];
+}): RepairResult {
+  const { investigationId, remoteChecks, attempts, winningRecord, summaryPath, extraSecrets } =
+    params;
+  const redact = (value: string) => redactSecrets(value, { extraSecrets });
+  const sanitizedRemoteChecks: RemoteChecksStatus = {
+    status: remoteChecks.status,
+    reason: redact(remoteChecks.reason),
+  };
+
+  const localPassed = winningRecord !== undefined;
+  const remoteFailed = sanitizedRemoteChecks.status === "failed";
+  const lastAttempt = attempts.at(-1);
+
+  let status: RepairResult["status"] = "failed";
+  let reason: string | undefined;
+  if (localPassed && !remoteFailed) {
+    status = "verified_locally";
+  } else if (localPassed && remoteFailed) {
+    reason = `Remote checks failed: ${sanitizedRemoteChecks.reason}`;
+  } else if (lastAttempt?.deterministicPassed && lastAttempt.reviewerError) {
+    reason = lastAttempt.reviewerError;
+  } else {
+    reason =
+      lastAttempt?.failureReasons.join("; ") ||
+      lastAttempt?.reviewerError ||
+      "Repair failed deterministic verification";
+  }
+
+  const result: RepairResult = {
+    status,
+    ...(reason !== undefined ? { reason: redact(reason) } : {}),
+    localVerification: localPassed ? "passed" : "failed",
+    remoteChecks: sanitizedRemoteChecks,
+    autoMerge: false,
+    contributorBranchModified: false,
+    investigationId,
+    attempts,
+    ...(winningRecord ? { winningAttempt: winningRecord.attempt } : {}),
+    ...(winningRecord?.patchPath ? { patchPath: winningRecord.patchPath } : {}),
+    ...(winningRecord?.patchSha256 ? { patchSha256: winningRecord.patchSha256 } : {}),
+    summaryPath,
+  };
+  persistJson(summaryPath, result, extraSecrets);
+  return result;
 }
 
 /**
  * Orchestrate an explicitly authorized, bounded third-workspace repair loop (at most 2 attempts).
- * Deterministic gates enforce authorization, edit scope, frozen/existing test integrity,
- * three-way proof, existing suite XML results, and patch safety regardless of reviewer opinion.
+ * Deterministic gates enforce authorization, head freshness, edit scope, frozen/existing test
+ * integrity, three-way proof, existing suite XML results, and patch safety regardless of reviewer
+ * opinion. An independent Omega reviewer must complete before returning verified_locally.
  */
 export async function runAuthorizedRepair(
   input: AuthorizedRepairInput,
   deps: AuthorizedRepairDependencies = {},
 ): Promise<RepairResult> {
   const investigationId = input.investigationId ?? randomUUID();
+  const extraSecrets = collectEnvSecrets();
   const remoteChecks = input.remoteChecks ?? DEFAULT_REMOTE_CHECKS;
-  const executeWorker = deps.executeWorker;
   const executeMaven = deps.executeMaven ?? runOfflineMaven;
   const prepareWorkspace = deps.prepareWorkspace ?? prepareRevisions;
 
@@ -509,304 +697,95 @@ export async function runAuthorizedRepair(
     finding: input.finding,
     expectedFailureSignature,
   });
-  if (!auth.authorized) {
+  if (!auth.authorized || !expectedFailureSignature) {
     const result: RepairResult = {
       status: "unauthorized",
-      reason: redactSecrets(auth.reason),
+      reason: redactSecrets(
+        auth.authorized ? "Finding is missing a failure signature" : auth.reason,
+        { extraSecrets },
+      ),
       localVerification: "failed",
-      remoteChecks,
+      remoteChecks: {
+        status: remoteChecks.status,
+        reason: redactSecrets(remoteChecks.reason, { extraSecrets }),
+      },
       autoMerge: false,
       contributorBranchModified: false,
       investigationId,
       attempts: [],
       summaryPath,
     };
-    persistJson(summaryPath, result);
+    persistJson(summaryPath, result, extraSecrets);
     return result;
   }
 
-  // Verify frozen test integrity before starting any attempt.
-  restoreFrozenTest(input.frozenTest);
+  if (
+    input.currentRevisions &&
+    (input.currentRevisions.baseSha !== input.revisions.baseSha ||
+      input.currentRevisions.headSha !== input.revisions.headSha)
+  ) {
+    const result: RepairResult = {
+      status: "failed",
+      reason: redactSecrets(
+        `Stale revisions: expected base ${input.revisions.baseSha} / head ${input.revisions.headSha}, got base ${input.currentRevisions.baseSha} / head ${input.currentRevisions.headSha}`,
+        { extraSecrets },
+      ),
+      localVerification: "failed",
+      remoteChecks: {
+        status: remoteChecks.status,
+        reason: redactSecrets(remoteChecks.reason, { extraSecrets }),
+      },
+      autoMerge: false,
+      contributorBranchModified: false,
+      investigationId,
+      attempts: [],
+      summaryPath,
+    };
+    persistJson(summaryPath, result, extraSecrets);
+    return result;
+  }
 
   const attempts: RepairAttemptRecord[] = [];
   let previousFeedback: string | undefined;
-  let winningAttempt: number | undefined;
-  let winningPatchPath: string | undefined;
-  let winningPatchSha256: string | undefined;
+  let winningRecord: RepairAttemptRecord | undefined;
 
   for (let attempt = 1; attempt <= auth.policy.maxAttempts; attempt++) {
-    const failureReasons: string[] = [];
-    const record: RepairAttemptRecord = {
+    const outcome = await runRepairAttempt({
       attempt,
-      changedFiles: [],
-      patchValid: false,
-      testsPreserved: true,
-      scopeValid: false,
-      deterministicPassed: false,
-      failureReasons,
-    };
-    let patchForReview: string | undefined;
-    let verifiedEdits: RepairEdit[] | undefined;
+      input,
+      policy: auth.policy,
+      expectedFailureSignature,
+      investigationId,
+      previousFeedback,
+      extraSecrets,
+      deps: {
+        executeWorker: deps.executeWorker,
+        executeMaven,
+        prepareWorkspace,
+        recordUsage: deps.recordUsage,
+      },
+    });
+    attempts.push(outcome.record);
 
-    try {
-      // Fresh third workspace for the repaired candidate (never modifies caller's base/candidate).
-      const repairedRevs = prepareWorkspace(input.revisions);
-      const beforeSnapshot = snapshotWorkspace(repairedRevs.candidate);
-      const existingPaths = new Set(beforeSnapshot.keys());
-      const allowedContents = auth.policy.allowedFiles.map((path) => {
-        const entry = beforeSnapshot.get(path);
-        if (!entry || entry.type !== "file" || !entry.bytes) {
-          throw new Error(`Allowed repair file missing or not a regular file: ${path}`);
-        }
-        return { path, content: entry.bytes.toString("utf8") };
-      });
-
-      const workerOutput = await proposeRepairWithTirion(
-        {
-          ...input.worker,
-          promptInput: {
-            repository: input.repository,
-            prTitle: input.prTitle,
-            prBody: input.prBody,
-            intentQuotes: input.finding.supportingEvidence,
-            rootCause: input.finding.rootCause,
-            failureSummary: input.finding.outcome.failureSummary ?? input.finding.rootCause,
-            frozenTest: input.frozenTest,
-            allowedFiles: allowedContents,
-            attempt,
-            maxAttempts: auth.policy.maxAttempts,
-            ...(previousFeedback ? { previousFeedback } : {}),
-          },
-          allowedFiles: auth.policy.allowedFiles,
-          existingPaths,
-        },
-        executeWorker,
-      );
-      record.workerSummary = redactSecrets(workerOutput.summary);
-      verifiedEdits = workerOutput.edits;
-
-      // Materialize validated edits safely (O_NOFOLLOW, regular existing non-hardlinked files).
-      applyEditsSafely(repairedRevs.candidate, verifiedEdits);
-      const afterSnapshot = snapshotWorkspace(repairedRevs.candidate);
-      const boundary = verifySnapshotBoundary(
-        beforeSnapshot,
-        afterSnapshot,
-        auth.policy.allowedFiles,
-        new Set([input.frozenTest.path]),
-      );
-      record.changedFiles = boundary.changedFiles;
-      if (boundary.changedFiles.length === 0) {
-        throw new Error("Repair produced no changes to allowed files");
-      }
-      record.scopeValid = true;
-
-      // Build deterministic patch from verified in-memory snapshot bytes.
-      const builtPatch = buildDeterministicPatch({
-        before: beforeSnapshot,
-        after: afterSnapshot,
-        allowedFiles: auth.policy.allowedFiles,
-        changedFiles: boundary.changedFiles,
-      });
-      validatePatchPaths(builtPatch.patch, auth.policy.allowedFiles);
-      const redactedPatch = redactSecrets(builtPatch.patch);
-      const patchContainsSecret = redactedPatch !== builtPatch.patch;
-      const patchPath = join(input.artifactDirectory, `attempt-${attempt}.patch`);
-      durableWrite(patchPath, redactedPatch);
-      record.patchPath = patchPath;
-      if (patchContainsSecret) {
-        failureReasons.push("Repair patch contains potential secret material");
-        record.patchValid = false;
-      } else {
-        record.patchSha256 = builtPatch.sha256;
-        record.patchValid = true;
-      }
-      patchForReview = redactedPatch;
-
-      // Three-way proof using fresh base/original candidate and the repaired third workspace.
-      const proofRevs = prepareWorkspace(input.revisions);
-      for (const workspace of [proofRevs.base, proofRevs.candidate, repairedRevs.candidate]) {
-        rejectExistingGeneratedReport(workspace, input.frozenTest.path);
-        materializeFrozenTest(workspace, input.frozenTest);
-        verifyFrozenTestUnchanged(workspace, input.frozenTest);
-      }
-
-      const mavenSettings = {
-        image: input.maven.image,
-        cache: input.maven.cache,
-        cacheType: input.maven.cacheType,
-        timeoutMs: input.maven.timeoutMs,
-      };
-      const baseExec = await executeMaven({
-        ...mavenSettings,
-        workspace: proofRevs.base,
-        identity: { investigationId, role: "base" },
-      });
-      verifyFrozenTestUnchanged(proofRevs.base, input.frozenTest);
-      const baseOutcome = classifyGeneratedTest(proofRevs.base, input.frozenTest.path, baseExec);
-
-      const candExec = await executeMaven({
-        ...mavenSettings,
-        workspace: proofRevs.candidate,
-        identity: { investigationId, role: "candidate" },
-      });
-      verifyFrozenTestUnchanged(proofRevs.candidate, input.frozenTest);
-      const candOutcome = classifyGeneratedTest(proofRevs.candidate, input.frozenTest.path, candExec);
-      const candEvidence =
-        candOutcome === "test_failure"
-          ? generatedFailureEvidence(proofRevs.candidate, input.frozenTest.path, candExec)
-          : undefined;
-
-      const repairedExec = await executeMaven({
-        ...mavenSettings,
-        workspace: repairedRevs.candidate,
-        identity: { investigationId, role: "repaired" },
-      });
-      verifyFrozenTestUnchanged(repairedRevs.candidate, input.frozenTest);
-      const repairedAfterMaven = snapshotWorkspace(repairedRevs.candidate);
-      verifyTestTreeIntact(beforeSnapshot, repairedAfterMaven, new Set([input.frozenTest.path]));
-      const repairedOutcome = classifyGeneratedTest(
-        repairedRevs.candidate,
-        input.frozenTest.path,
-        repairedExec,
-      );
-
-      const signatureMatched =
-        candEvidence?.signature !== undefined &&
-        candEvidence.signature === expectedFailureSignature;
-      const proofPassed =
-        baseOutcome === "passed" &&
-        candOutcome === "test_failure" &&
-        signatureMatched &&
-        repairedOutcome === "passed";
-      const proofReason = proofPassed
-        ? undefined
-        : baseOutcome !== "passed"
-          ? `Frozen test did not pass base (got ${baseOutcome})`
-          : candOutcome !== "test_failure"
-            ? `Frozen test did not fail original candidate (got ${candOutcome})`
-            : !signatureMatched
-              ? "Original candidate failure signature did not match confirmed finding"
-              : `Frozen test did not pass repaired candidate (got ${repairedOutcome})`;
-      record.threeWayProof = {
-        passed: proofPassed,
-        base: baseOutcome,
-        originalCandidate: candOutcome,
-        repairedCandidate: repairedOutcome,
-        expectedFailureSignature: expectedFailureSignature!,
-        ...(candEvidence?.signature ? { observedCandidateSignature: candEvidence.signature } : {}),
-        signatureMatched,
-        ...(proofReason ? { reason: proofReason } : {}),
-      };
-      if (proofReason) failureReasons.push(proofReason);
-
-      // Existing suite verification in a separate fresh workspace (without frozen test).
-      const suiteRevs = prepareWorkspace(input.revisions);
-      const suiteBefore = snapshotWorkspace(suiteRevs.candidate);
-      applyEditsSafely(suiteRevs.candidate, verifiedEdits);
-      const suiteAfterEdits = snapshotWorkspace(suiteRevs.candidate);
-      verifySnapshotBoundary(suiteBefore, suiteAfterEdits, auth.policy.allowedFiles);
-      const suiteExec = await executeMaven({
-        ...mavenSettings,
-        workspace: suiteRevs.candidate,
-        identity: { investigationId, role: "repaired" },
-      });
-      const suiteAfterMaven = snapshotWorkspace(suiteRevs.candidate);
-      verifyTestTreeIntact(suiteBefore, suiteAfterMaven);
-      const suiteResult = verifyExistingSuiteReports(suiteRevs.candidate, suiteExec);
-      record.existingSuite = suiteResult;
-      if (!suiteResult.passed) {
-        failureReasons.push(suiteResult.reason ?? "Existing suite verification failed");
-      }
-
-      // Independent Omega Reviewer (strictly advisory).
-      if (input.reviewerProvider && patchForReview) {
-        try {
-          record.reviewer = await reviewRepair(
-            {
-              repository: input.repository,
-              prTitle: input.prTitle,
-              intentQuotes: input.finding.supportingEvidence,
-              rootCause: input.finding.rootCause,
-              failureSignature: expectedFailureSignature!,
-              failureSummary: input.finding.outcome.failureSummary ?? input.finding.rootCause,
-              allowedFiles: auth.policy.allowedFiles,
-              touchedFiles: record.changedFiles,
-              patch: patchForReview,
-              frozenTestPath: input.frozenTest.path,
-              frozenTestSha256: input.frozenTest.sha256,
-              threeWayProof: {
-                base: baseOutcome,
-                originalCandidate: candOutcome,
-                repairedCandidate: repairedOutcome,
-                signatureMatched,
-              },
-              existingSuite: suiteResult,
-              attempt,
-            },
-            input.reviewerProvider,
-            deps.recordUsage,
-          );
-        } catch (reviewError) {
-          record.reviewerError = redactSecrets(
-            reviewError instanceof Error ? reviewError.message : String(reviewError),
-          );
-        }
-      }
-    } catch (error) {
-      const message = redactSecrets(error instanceof Error ? error.message : String(error));
-      if (/frozen test|test file modified|test directory changed/i.test(message)) {
-        record.testsPreserved = false;
-      }
-      failureReasons.push(message);
+    if (outcome.record.deterministicPassed && outcome.record.reviewer && !outcome.record.reviewerError) {
+      winningRecord = outcome.record;
+      break;
     }
-
-    record.failureReasons = sanitizeReasons(failureReasons);
-    record.deterministicPassed =
-      record.scopeValid &&
-      record.testsPreserved &&
-      record.patchValid &&
-      record.threeWayProof?.passed === true &&
-      record.existingSuite?.passed === true &&
-      record.failureReasons.length === 0;
-
-    const attemptPath = join(input.artifactDirectory, `attempt-${attempt}.json`);
-    record.artifactPath = attemptPath;
-    persistJson(attemptPath, record);
-    attempts.push(record);
-
-    if (record.deterministicPassed) {
-      winningAttempt = attempt;
-      winningPatchPath = record.patchPath;
-      winningPatchSha256 = record.patchSha256;
+    if (outcome.stopReason !== undefined) {
       break;
     }
     previousFeedback = redactSecrets(
-      `Attempt ${attempt} failed deterministic verification: ${record.failureReasons.join("; ")}`,
-      { maxBytes: 4000 },
+      `Attempt ${attempt} failed deterministic verification: ${outcome.record.failureReasons.join("; ")}`,
+      { extraSecrets, maxBytes: 4000 },
     );
   }
 
-  const passed = winningAttempt !== undefined;
-  const result: RepairResult = {
-    status: passed ? "verified_locally" : "failed",
-    ...(passed
-      ? {}
-      : {
-          reason:
-            attempts.at(-1)?.failureReasons.join("; ") ||
-            "Repair failed deterministic verification",
-        }),
-    localVerification: passed ? "passed" : "failed",
-    remoteChecks,
-    autoMerge: false,
-    contributorBranchModified: false,
+  return finalizeRepair({
     investigationId,
+    remoteChecks,
     attempts,
-    ...(winningAttempt !== undefined ? { winningAttempt } : {}),
-    ...(winningPatchPath ? { patchPath: winningPatchPath } : {}),
-    ...(winningPatchSha256 ? { patchSha256: winningPatchSha256 } : {}),
+    winningRecord,
     summaryPath,
-  };
-  persistJson(summaryPath, result);
-  return result;
+    extraSecrets,
+  });
 }

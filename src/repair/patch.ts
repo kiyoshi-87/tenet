@@ -148,6 +148,7 @@ export function buildDeterministicPatch(options: {
   if (uniqueChanged.length === 0) {
     throw new Error("No changed files to build a repair patch");
   }
+  const validatedPairs: Array<{ relPath: string; mode: number; before: Buffer; after: Buffer }> = [];
   for (const relPath of uniqueChanged) {
     if (!allowed.has(relPath)) {
       throw new Error(`Changed file is outside repair allowlist: ${relPath}`);
@@ -163,6 +164,12 @@ export function buildDeterministicPatch(options: {
     if (oldEntry.bytes.equals(newEntry.bytes)) {
       throw new Error(`Repair patch file is unchanged: ${relPath}`);
     }
+    validatedPairs.push({
+      relPath,
+      mode: oldEntry.mode & 0o777,
+      before: oldEntry.bytes,
+      after: newEntry.bytes,
+    });
   }
 
   const staging = mkdtempSync(join(tmpdir(), "tenet-repair-patch-"));
@@ -176,16 +183,14 @@ export function buildDeterministicPatch(options: {
   };
   try {
     const sections: string[] = [];
-    for (const relPath of uniqueChanged) {
-      const beforeEntry = options.before.get(relPath)!;
-      const afterEntry = options.after.get(relPath)!;
+    for (const pair of validatedPairs) {
+      const { relPath } = pair;
       const leftFile = join(staging, "a", relPath);
       const rightFile = join(staging, "b", relPath);
       mkdirSync(dirname(leftFile), { recursive: true, mode: 0o700 });
       mkdirSync(dirname(rightFile), { recursive: true, mode: 0o700 });
-      const fileMode = beforeEntry.mode & 0o777;
-      writeFileSync(leftFile, beforeEntry.bytes!, { mode: fileMode });
-      writeFileSync(rightFile, afterEntry.bytes!, { mode: fileMode });
+      writeFileSync(leftFile, pair.before, { mode: pair.mode });
+      writeFileSync(rightFile, pair.after, { mode: pair.mode });
 
       const result = spawnSync(
         "/usr/bin/git",

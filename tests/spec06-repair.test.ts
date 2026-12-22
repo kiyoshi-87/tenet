@@ -137,6 +137,11 @@ function createFixtureRepo(): {
   };
 }
 
+const PRE_SHIFT = {
+  authorizedAt: "2026-01-10T08:00:00Z",
+  shiftStartedAt: "2026-01-10T09:00:00Z",
+};
+
 function makeInput(
   fx: ReturnType<typeof createFixtureRepo>,
   overrides: Partial<AuthorizedRepairInput> = {},
@@ -185,6 +190,7 @@ function makeInput(
       repository: "acme/orders",
       allowedFiles: [SERVICE_PATH],
       maxAttempts: 2,
+      ...PRE_SHIFT,
     },
     revisions: {
       repository: fx.repo,
@@ -383,6 +389,7 @@ test("out-of-scope edits are blocked and retained across at most 2 attempts", as
           repository: "acme/orders",
           allowedFiles: [SERVICE_PATH],
           maxAttempts: 5, // must be capped at 2
+          ...PRE_SHIFT,
         },
       }),
       {
@@ -606,5 +613,270 @@ test("verifyExistingSuiteReports rejects DTD, symlinks, skipped tests, and zero 
     assert.equal(verified.reportCount, 1);
   } finally {
     rmSync(root, { recursive: true, force: true });
+  }
+});
+
+test("large clean patch (>16 KiB) is not truncated or falsely flagged as a secret", async () => {
+  const fx = createFixtureRepo();
+  try {
+    const padding = Array.from({ length: 400 }, (_, i) => `  // benign line ${i}: ${"x".repeat(40)}`).join("\n");
+    const largeFixed = `class ShippingService {\n  boolean free(int total) { return total >= 500; }\n${padding}\n}\n`;
+    const result = await runAuthorizedRepair(makeInput(fx), {
+      executeWorker: mockWorkerReturning([{ path: SERVICE_PATH, content: largeFixed }]),
+      executeMaven: standardMavenMock(),
+    });
+    assert.equal(result.status, "verified_locally");
+    assert.equal(result.localVerification, "passed");
+    assert.equal(result.attempts[0]?.patchValid, true);
+    assert.ok(result.attempts[0]?.patchSha256);
+    assert.ok(result.attempts[0]?.patchPath);
+    const savedPatch = readFileSync(result.attempts[0].patchPath, "utf8");
+    assert.ok(Buffer.byteLength(savedPatch, "utf8") > 16 * 1024);
+    assert.ok(!savedPatch.includes("[truncated]"));
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("authorized repair fails closed when reviewerProvider is missing or throws, while recording deterministicPassed", async () => {
+  const fx = createFixtureRepo();
+  const envSecret = "reviewer-boom-secret-876543";
+  const prev = process.env.TENET_TEST_API_KEY;
+  process.env.TENET_TEST_API_KEY = envSecret;
+  try {
+    const withoutReviewer = await runAuthorizedRepair(
+      makeInput(fx, { reviewerProvider: undefined }),
+      {
+        executeWorker: mockWorkerReturning([{ path: SERVICE_PATH, content: FIXED_SERVICE }]),
+        executeMaven: standardMavenMock(),
+      },
+    );
+    assert.equal(withoutReviewer.status, "failed");
+    assert.equal(withoutReviewer.localVerification, "failed");
+    assert.equal(withoutReviewer.winningAttempt, undefined);
+    assert.equal(withoutReviewer.attempts.length, 1);
+    assert.equal(withoutReviewer.attempts[0]?.deterministicPassed, true);
+    assert.match(withoutReviewer.attempts[0]?.reviewerError ?? "", /reviewer provider is required/i);
+    assert.match(withoutReviewer.reason ?? "", /reviewer provider is required/i);
+
+    const throwingReviewer = await runAuthorizedRepair(
+      makeInput(fx, {
+        reviewerProvider: functionModel({
+          id: "reviewer-throws",
+          respond: () => {
+            throw new Error(`provider exploded with ${envSecret}`);
+          },
+        }),
+      }),
+      {
+        executeWorker: mockWorkerReturning([{ path: SERVICE_PATH, content: FIXED_SERVICE }]),
+        executeMaven: standardMavenMock(),
+      },
+    );
+    assert.equal(throwingReviewer.status, "failed");
+    assert.equal(throwingReviewer.localVerification, "failed");
+    assert.equal(throwingReviewer.winningAttempt, undefined);
+    assert.equal(throwingReviewer.attempts.length, 1);
+    assert.equal(throwingReviewer.attempts[0]?.deterministicPassed, true);
+    assert.ok(throwingReviewer.attempts[0]?.reviewerError);
+    assert.ok(!throwingReviewer.attempts[0].reviewerError.includes(envSecret));
+    assert.ok(throwingReviewer.summaryPath);
+    assert.ok(!readFileSync(throwingReviewer.summaryPath, "utf8").includes(envSecret));
+  } finally {
+    if (prev === undefined) delete process.env.TENET_TEST_API_KEY;
+    else process.env.TENET_TEST_API_KEY = prev;
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("remoteChecks failed does not return verified_locally while preserving localVerification passed", async () => {
+  const fx = createFixtureRepo();
+  try {
+    const result = await runAuthorizedRepair(
+      makeInput(fx, {
+        remoteChecks: { status: "failed", reason: "SonarQube quality gate failed" },
+      }),
+      {
+        executeWorker: mockWorkerReturning([{ path: SERVICE_PATH, content: FIXED_SERVICE }]),
+        executeMaven: standardMavenMock(),
+      },
+    );
+    assert.equal(result.status, "failed");
+    assert.equal(result.localVerification, "passed");
+    assert.deepEqual(result.remoteChecks, {
+      status: "failed",
+      reason: "SonarQube quality gate failed",
+    });
+    assert.match(result.reason ?? "", /Remote checks failed/i);
+    assert.equal(result.winningAttempt, 1);
+    assert.ok(result.patchSha256);
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("stale currentRevisions stops repair before worker or Maven and persists failure summary", async () => {
+  const fx = createFixtureRepo();
+  try {
+    let workerCalls = 0;
+    let mavenCalls = 0;
+    const result = await runAuthorizedRepair(
+      makeInput(fx, {
+        currentRevisions: { baseSha: fx.baseSha, headSha: "f".repeat(40) },
+      }),
+      {
+        executeWorker: async () => {
+          workerCalls++;
+          return { stdout: "", stderr: "" };
+        },
+        executeMaven: async () => {
+          mavenCalls++;
+          return { code: 0, stdout: "", stderr: "", timedOut: false };
+        },
+      },
+    );
+    assert.equal(workerCalls, 0);
+    assert.equal(mavenCalls, 0);
+    assert.equal(result.status, "failed");
+    assert.equal(result.localVerification, "failed");
+    assert.match(result.reason ?? "", /Stale revisions/i);
+    assert.ok(result.summaryPath);
+    const saved = JSON.parse(readFileSync(result.summaryPath, "utf8"));
+    assert.equal(saved.status, "failed");
+    assert.match(saved.reason, /Stale revisions/i);
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("corrupted frozen test persists failure summary with testsPreserved false instead of throwing", async () => {
+  const fx = createFixtureRepo();
+  try {
+    const good = freezeTest(FROZEN_TEST_PATH, Buffer.from(FROZEN_TEST_SOURCE, "utf8"));
+    const corrupted = { ...good, sha256: "0".repeat(64) };
+    let workerCalls = 0;
+    const result = await runAuthorizedRepair(makeInput(fx, { frozenTest: corrupted }), {
+      executeWorker: async () => {
+        workerCalls++;
+        return { stdout: "", stderr: "" };
+      },
+      executeMaven: standardMavenMock(),
+    });
+    assert.equal(workerCalls, 0);
+    assert.equal(result.status, "failed");
+    assert.equal(result.localVerification, "failed");
+    assert.equal(result.attempts.length, 1);
+    assert.equal(result.attempts[0]?.testsPreserved, false);
+    assert.match(result.reason ?? "", /integrity check failed/i);
+    assert.ok(result.summaryPath);
+    const saved = JSON.parse(readFileSync(result.summaryPath, "utf8"));
+    assert.equal(saved.status, "failed");
+    assert.equal(saved.attempts[0].testsPreserved, false);
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
+  }
+});
+
+test("detects added test files, base/candidate test tampering, and non-target workspace edits during Maven", async () => {
+  const fx = createFixtureRepo();
+  try {
+    const addedTest = await runAuthorizedRepair(makeInput(fx), {
+      executeWorker: mockWorkerReturning([{ path: SERVICE_PATH, content: FIXED_SERVICE }]),
+      executeMaven: async (run) => {
+        const hasFrozen = (() => {
+          try {
+            readFileSync(join(run.workspace, FROZEN_TEST_PATH), "utf8");
+            return true;
+          } catch {
+            return false;
+          }
+        })();
+        if (run.identity?.role === "base") {
+          writeReport(run.workspace, FROZEN_CLASS, passXml(FROZEN_CLASS));
+          return { code: 0, stdout: "", stderr: "", timedOut: false };
+        }
+        if (run.identity?.role === "candidate") {
+          writeReport(
+            run.workspace,
+            FROZEN_CLASS,
+            failXml(FROZEN_CLASS, "expected free shipping at 500"),
+          );
+          return { code: 1, stdout: "", stderr: "", timedOut: false };
+        }
+        if (run.identity?.role === "repaired" && hasFrozen) {
+          writeFileSync(
+            join(run.workspace, "src/test/java/com/example/SneakyTest.java"),
+            "class SneakyTest {}\n",
+            "utf8",
+          );
+          writeReport(run.workspace, FROZEN_CLASS, passXml(FROZEN_CLASS));
+          return { code: 0, stdout: "", stderr: "", timedOut: false };
+        }
+        writeReport(run.workspace, EXISTING_CLASS, passXml(EXISTING_CLASS, 2));
+        return { code: 0, stdout: "", stderr: "", timedOut: false };
+      },
+    });
+    assert.equal(addedTest.status, "failed");
+    assert.equal(addedTest.attempts[0]?.testsPreserved, false);
+    assert.ok(
+      addedTest.attempts[0]?.failureReasons.some((r) => /Unexpected test file added/i.test(r)),
+    );
+
+    const baseTamper = await runAuthorizedRepair(makeInput(fx), {
+      executeWorker: mockWorkerReturning([{ path: SERVICE_PATH, content: FIXED_SERVICE }]),
+      executeMaven: async (run) => {
+        if (run.identity?.role === "base") {
+          writeFileSync(join(run.workspace, EXISTING_TEST_PATH), "tampered base test\n", "utf8");
+          writeReport(run.workspace, FROZEN_CLASS, passXml(FROZEN_CLASS));
+          return { code: 0, stdout: "", stderr: "", timedOut: false };
+        }
+        return standardMavenMock()(run);
+      },
+    });
+    assert.equal(baseTamper.status, "failed");
+    assert.equal(baseTamper.attempts[0]?.testsPreserved, false);
+    assert.ok(
+      baseTamper.attempts[0]?.failureReasons.some((r) => /Test file modified/i.test(r)),
+    );
+
+    const candTamper = await runAuthorizedRepair(makeInput(fx), {
+      executeWorker: mockWorkerReturning([{ path: SERVICE_PATH, content: FIXED_SERVICE }]),
+      executeMaven: async (run) => {
+        if (run.identity?.role === "candidate") {
+          writeFileSync(join(run.workspace, EXISTING_TEST_PATH), "tampered cand test\n", "utf8");
+          writeReport(
+            run.workspace,
+            FROZEN_CLASS,
+            failXml(FROZEN_CLASS, "expected free shipping at 500"),
+          );
+          return { code: 1, stdout: "", stderr: "", timedOut: false };
+        }
+        return standardMavenMock()(run);
+      },
+    });
+    assert.equal(candTamper.status, "failed");
+    assert.equal(candTamper.attempts[0]?.testsPreserved, false);
+    assert.ok(
+      candTamper.attempts[0]?.failureReasons.some((r) => /Test file modified/i.test(r)),
+    );
+
+    const nonTestEdit = await runAuthorizedRepair(makeInput(fx), {
+      executeWorker: mockWorkerReturning([{ path: SERVICE_PATH, content: FIXED_SERVICE }]),
+      executeMaven: async (run) => {
+        if (run.identity?.role === "base") {
+          writeFileSync(join(run.workspace, "pom.xml"), "<project/>", "utf8");
+          writeReport(run.workspace, FROZEN_CLASS, passXml(FROZEN_CLASS));
+          return { code: 0, stdout: "", stderr: "", timedOut: false };
+        }
+        return standardMavenMock()(run);
+      },
+    });
+    assert.equal(nonTestEdit.status, "failed");
+    assert.equal(nonTestEdit.attempts[0]?.testsPreserved, true);
+    assert.ok(
+      nonTestEdit.attempts[0]?.failureReasons.some((r) => /Unexpected workspace file added/i.test(r)),
+    );
+  } finally {
+    rmSync(fx.root, { recursive: true, force: true });
   }
 });

@@ -1,5 +1,7 @@
 import { execFile } from "node:child_process";
 import {
+  closeSync,
+  fstatSync,
   lstatSync,
   mkdirSync,
   mkdtempSync,
@@ -10,6 +12,7 @@ import {
 import { basename, join } from "node:path";
 import { WORKER_LIMITS } from "../config.js";
 import { extractSubprocessDetails, SubprocessFailureError } from "../diagnostics/failure.js";
+import { openReadNoFollow } from "../storage/fs.js";
 import { freezeTest } from "./frozen-test.js";
 import type { FrozenTest } from "../contracts/index.js";
 import { validateTestEdits } from "./test-edit-policy.js";
@@ -233,13 +236,19 @@ export function prepareTirionInvocation(
   };
 }
 
-/** Read and parse `/work/result.json` rejecting symlinks, special files, and oversized payloads. */
+/** Read and parse `/work/result.json` rejecting symlinks, special files, hardlinks, and oversized payloads. */
 export function readWorkerOutputFile(work: string): unknown {
   const file = join(work, "result.json");
-  const stat = lstatSync(file);
-  if (!stat.isFile() || stat.isSymbolicLink() || stat.size > WORKER_LIMITS.outputFileBytes)
-    throw new Error("Invalid worker output file");
-  return JSON.parse(readFileSync(file, "utf8"));
+  const fd = openReadNoFollow(file);
+  try {
+    const stat = fstatSync(fd);
+    if (!stat.isFile() || stat.nlink !== 1 || stat.size > WORKER_LIMITS.outputFileBytes) {
+      throw new Error("Invalid worker output file");
+    }
+    return JSON.parse(readFileSync(fd, "utf8"));
+  } finally {
+    closeSync(fd);
+  }
 }
 
 /** Generate only structured test text; no agent tools, host home, or GitHub credentials are exposed. */

@@ -7,17 +7,39 @@ import type { WorkspaceSnapshot } from "../sandbox/workspace-snapshot.js";
 export const MAX_REPAIR_ATTEMPTS = 2;
 export const MAX_ALLOWED_REPAIR_FILES = 20;
 
+export class TestIntegrityError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "TestIntegrityError";
+  }
+}
+
 export interface RepairAuthorization {
   enabled: boolean;
   repository: string;
   allowedFiles: readonly string[];
   maxAttempts?: number;
+  authorizedAt?: string;
+  shiftStartedAt?: string;
 }
 
 export interface AuthorizedRepairPolicy {
   repository: string;
   allowedFiles: readonly string[];
   maxAttempts: number;
+  authorizedAt: string;
+  shiftStartedAt: string;
+}
+
+const ISO_UTC_PATTERN = /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/;
+
+function parseUtcTimestamp(value: string | undefined): number | undefined {
+  if (typeof value !== "string" || !ISO_UTC_PATTERN.test(value)) return undefined;
+  const ms = Date.parse(value);
+  if (!Number.isFinite(ms)) return undefined;
+  const normalized = new Date(ms).toISOString();
+  if (!normalized.startsWith(value.slice(0, 19))) return undefined;
+  return ms;
 }
 
 export interface RepairEdit {
@@ -69,7 +91,10 @@ export function validateRepairPath(path: string): string {
   if (!path.startsWith("src/main/")) {
     throw new Error(`Repair path must be under src/main/: ${path}`);
   }
-  const fileName = parts.at(-1)!;
+  const fileName = parts.at(-1);
+  if (!fileName) {
+    throw new Error(`Invalid repair path: ${JSON.stringify(path)}`);
+  }
   if (TEST_FILE_PATTERN.test(fileName)) {
     throw new Error(`Repair path cannot target test files: ${path}`);
   }
@@ -97,6 +122,25 @@ export function authorizeRepair(input: {
   const { authorization, repository, finding, expectedFailureSignature } = input;
   if (!authorization || authorization.enabled !== true) {
     return { authorized: false, reason: "Repair is disabled (report-only mode)" };
+  }
+  const authorizedAtMs = parseUtcTimestamp(authorization.authorizedAt);
+  const shiftStartedAtMs = parseUtcTimestamp(authorization.shiftStartedAt);
+  if (
+    authorizedAtMs === undefined ||
+    shiftStartedAtMs === undefined ||
+    !authorization.authorizedAt ||
+    !authorization.shiftStartedAt
+  ) {
+    return {
+      authorized: false,
+      reason: "Repair authorization requires valid ISO-8601 UTC authorizedAt and shiftStartedAt timestamps",
+    };
+  }
+  if (authorizedAtMs > shiftStartedAtMs) {
+    return {
+      authorized: false,
+      reason: "Repair must be authorized before the shift starts (authorizedAt > shiftStartedAt)",
+    };
   }
   if (!repository || !authorization.repository || authorization.repository !== repository) {
     return {
@@ -169,6 +213,8 @@ export function authorizeRepair(input: {
       repository,
       allowedFiles: [...uniqueAllowed].sort(compareWorkspaceNames),
       maxAttempts,
+      authorizedAt: authorization.authorizedAt,
+      shiftStartedAt: authorization.shiftStartedAt,
     },
   };
 }
@@ -212,6 +258,9 @@ export function verifySnapshotBoundary(
   const allowed = new Set(allowedFiles);
   for (const path of after.keys()) {
     if (!before.has(path)) {
+      if (frozenTestPaths.has(path) || path.startsWith("src/test/") || path.includes("/src/test/")) {
+        throw new TestIntegrityError(`Unexpected test file added during repair: ${path}`);
+      }
       throw new Error(`Unexpected workspace addition outside repair scope: ${path}`);
     }
   }
@@ -219,6 +268,9 @@ export function verifySnapshotBoundary(
   for (const [path, oldEntry] of before) {
     const current = after.get(path);
     if (!current) {
+      if (frozenTestPaths.has(path) || path.startsWith("src/test/") || path.includes("/src/test/")) {
+        throw new TestIntegrityError(`Test file deleted during repair: ${path}`);
+      }
       throw new Error(`Unexpected workspace deletion outside repair scope: ${path}`);
     }
     if (
@@ -229,7 +281,7 @@ export function verifySnapshotBoundary(
       continue;
     }
     if (frozenTestPaths.has(path) || path.startsWith("src/test/") || path.includes("/src/test/")) {
-      throw new Error(`Test file modified during repair: ${path}`);
+      throw new TestIntegrityError(`Test file modified during repair: ${path}`);
     }
     if (!allowed.has(path)) {
       throw new Error(`Out-of-scope file modified during repair: ${path}`);
