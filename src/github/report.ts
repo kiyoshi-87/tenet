@@ -23,6 +23,19 @@ import {
 } from "../storage/fs.js";
 import { redactSecrets } from "../diagnostics/failure.js";
 import { FINDING_CLASSIFICATIONS, isValidExecutionPair, type Finding } from "../investigation/investigator.js";
+import { isTenetProposalBranch } from "./proposal-api.js";
+import type { RemoteCheckEvaluation } from "./remote-checks.js";
+
+export interface RepairProposalReport {
+  proposalBranch: string;
+  commitSha: string;
+  patchSha256: string;
+  url: string;
+  localVerification: "passed";
+  remoteChecks: RemoteCheckEvaluation;
+  autoMerge: false;
+  contributorBranchModified: false;
+}
 
 interface ReportIdentity {
   repository: string;
@@ -38,6 +51,7 @@ export interface ReportInput extends ReportIdentity {
   suiteBase: { code: number | null; timedOut: boolean };
   suiteCandidate: { code: number | null; timedOut: boolean };
   findings?: Finding[];
+  repairProposal?: RepairProposalReport;
   outcomes: Array<{
     path: string;
     sha256: string;
@@ -85,6 +99,101 @@ const outcomes = new Set<MavenOutcome>([
   "missing_report",
   "invalid_report",
 ]);
+
+const REMOTE_CHECK_STATUSES = new Set(["passed", "pending", "unavailable", "failed"]);
+
+function isValidProposalUrl(
+  url: string,
+  repository: string,
+  baseSha: string,
+  headSha: string,
+  proposalBranch: string,
+): boolean {
+  const allowed = [
+    `https://github.com/${repository}/tree/${proposalBranch}`,
+    `https://github.com/${repository}/compare/${baseSha}...${proposalBranch}`,
+    `https://github.com/${repository}/compare/${headSha}...${proposalBranch}`,
+  ];
+  return allowed.includes(url);
+}
+
+function validateRepairProposal(
+  proposal: RepairProposalReport,
+  input: ReportInput,
+): void {
+  if (
+    !proposal ||
+    !isTenetProposalBranch(proposal.proposalBranch) ||
+    proposal.proposalBranch.startsWith("refs/heads/") ||
+    !SHA1_HEX_PATTERN.test(proposal.commitSha) ||
+    !SHA256_HEX_PATTERN.test(proposal.patchSha256) ||
+    !isValidProposalUrl(
+      proposal.url,
+      input.repository,
+      input.baseSha,
+      input.headSha,
+      proposal.proposalBranch,
+    ) ||
+    proposal.localVerification !== "passed" ||
+    proposal.autoMerge !== false ||
+    proposal.contributorBranchModified !== false ||
+    !proposal.remoteChecks ||
+    !REMOTE_CHECK_STATUSES.has(proposal.remoteChecks.status) ||
+    !REMOTE_CHECK_STATUSES.has(proposal.remoteChecks.qualityGateStatus) ||
+    !Array.isArray(proposal.remoteChecks.missingChecks) ||
+    proposal.remoteChecks.missingChecks.some((item) => typeof item !== "string") ||
+    !Array.isArray(proposal.remoteChecks.failedChecks) ||
+    proposal.remoteChecks.failedChecks.some((item) => typeof item !== "string") ||
+    !Array.isArray(proposal.remoteChecks.pendingChecks) ||
+    proposal.remoteChecks.pendingChecks.some((item) => typeof item !== "string") ||
+    !Array.isArray(proposal.remoteChecks.reasons) ||
+    proposal.remoteChecks.reasons.some((item) => typeof item !== "string")
+  ) {
+    throw new Error("Invalid repair proposal report");
+  }
+}
+
+function renderRepairProposalLines(
+  proposal: RepairProposalReport,
+  safe: (value: string) => string,
+): string[] {
+  const rc = proposal.remoteChecks;
+  let statusLine: string;
+  if (rc.status === "passed") {
+    statusLine =
+      "- Remote checks: **passed** (all required checks and configured quality gate passed; human review is required before merging).";
+  } else if (rc.status === "pending") {
+    statusLine =
+      "- Remote checks: **pending** — pending remote checks / not verified ready.";
+  } else if (rc.status === "failed") {
+    statusLine = "- Remote checks: **failed** — not verified ready.";
+  } else {
+    statusLine =
+      "- Remote checks: **unavailable** — not verified ready (missing or unavailable checks are not passes).";
+  }
+  const lines = [
+    "",
+    "### Repair proposal",
+    `- Proposal branch: \`${proposal.proposalBranch}\` ([view proposal](${proposal.url}))`,
+    `- Proposal commit: \`${proposal.commitSha}\`; patch SHA-256: \`${proposal.patchSha256}\``,
+    `- Local verification: **${proposal.localVerification}**; quality gate: **${rc.qualityGateStatus}**`,
+    statusLine,
+    "- Contributor branch was not modified; auto-merge is disabled.",
+  ];
+  if (rc.missingChecks.length > 0) {
+    lines.push(`- Missing checks: ${rc.missingChecks.map(safe).join(", ")}`);
+  }
+  if (rc.failedChecks.length > 0) {
+    lines.push(`- Failed checks: ${rc.failedChecks.map(safe).join(", ")}`);
+  }
+  if (rc.pendingChecks.length > 0) {
+    lines.push(`- Pending checks: ${rc.pendingChecks.map(safe).join(", ")}`);
+  }
+  if (rc.reasons.length > 0) {
+    lines.push(`- Check details: ${rc.reasons.map(safe).join("; ")}`);
+  }
+  return lines;
+}
 
 export function renderReport(input: AnyReportInput): string {
   if (
@@ -203,6 +312,9 @@ export function renderReport(input: AnyReportInput): string {
       ))
   )
     throw new Error("Invalid investigation findings");
+  if (input.repairProposal !== undefined) {
+    validateRepairProposal(input.repairProposal, input);
+  }
   const safe = (value: string) => redactSecrets(value).replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/[\\`*_\[\]{}()#!|@]/g, "\\$&").replace(/[\r\n]+/g, " ");
   const suite = (value: ReportInput["suiteBase"]) =>
     `exit ${value.code === null ? "unavailable" : value.code}; timeout ${value.timedOut ? "yes" : "no"}`;
@@ -263,6 +375,7 @@ export function renderReport(input: AnyReportInput): string {
       "Intent relevance and root cause are model assessments; review the cited evidence. Deterministic gates require matching reruns and relevant explicit intent before confirmation.",
     ] : ["These are preliminary execution outcomes, not confirmed regressions. A passing result does not establish full coverage; failing or incompatible tests require investigation and intent evidence. The existing suites and generated tests were run separately."]),
     "Passing selected tests does not prove that no regressions exist. Existing suites and generated tests were run separately.",
+    ...(input.repairProposal ? renderRepairProposalLines(input.repairProposal, safe) : []),
     "",
     "### Reproduction",
     `Use the pinned revisions above, integrate the head into the base, and inject the identical frozen tests identified by their SHA-256 hashes. In separate restricted containers using \`${input.image}\` and the prepared read-only Maven cache mounted at \`/cache\`, run \`mvn --offline --batch-mode -Dmaven.repo.local=/cache test\` for each revision. Contact the operator for the frozen test bytes and retained local evidence.`,

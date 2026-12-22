@@ -1,4 +1,5 @@
 import type { GitHubRead } from "../github/pr-evidence.js";
+import { isTenetProposalBranch } from "../github/proposal-api.js";
 import type { Revision } from "./monitor.js";
 import { stablePrKey } from "../workflow/stable-pr-workflow.js";
 
@@ -17,12 +18,15 @@ export async function listOpenPullRequests(repository: string, read: GitHubRead)
       if (!value || typeof value !== "object" || Array.isArray(value)) throw new Error("Invalid GitHub pull request");
       const row = value as Record<string, unknown>;
       const base = row.base as { sha?: unknown } | null;
-      const head = row.head as { sha?: unknown } | null;
+      const head = row.head as { sha?: unknown; ref?: unknown } | null;
       if (row.state !== "open" || typeof row.draft !== "boolean" || typeof row.number !== "number" || typeof base?.sha !== "string" || typeof head?.sha !== "string") throw new Error("Invalid GitHub pull request");
+      if (head.ref !== undefined && typeof head.ref !== "string") throw new Error("Invalid GitHub pull request");
       const revision = { number: row.number, draft: row.draft, baseSha: base.sha, headSha: head.sha };
       stablePrKey({ repository, ...revision });
       if (numbers.has(revision.number)) throw new Error("GitHub listing changed during pagination");
-      numbers.add(revision.number); all.push(revision);
+      numbers.add(revision.number);
+      if (typeof head.ref === "string" && isTenetProposalBranch(head.ref)) continue;
+      all.push(revision);
     }
     let hasNext = false;
     if (response.link) {

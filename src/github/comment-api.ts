@@ -3,6 +3,7 @@ import type { CommentApi } from "./report.js";
 export interface ApiReply {
   status: number;
   body: string;
+  link?: string;
 }
 export type ApiRequest = (
   method: "GET" | "POST" | "PATCH",
@@ -171,6 +172,7 @@ export function githubApiRequest(token: string): ApiRequest {
     return {
       status: response.status,
       body: Buffer.concat(chunks).toString("utf8"),
+      link: response.headers.get("link") ?? undefined,
     };
   };
 }
