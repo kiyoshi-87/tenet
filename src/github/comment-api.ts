@@ -1,8 +1,10 @@
+import { REPO_PATTERN } from "../storage/fs.js";
 import type { CommentApi } from "./report.js";
 
 export interface ApiReply {
   status: number;
   body: string;
+  link?: string;
 }
 export type ApiRequest = (
   method: "GET" | "POST" | "PATCH",
@@ -40,7 +42,7 @@ export function githubCommentApi(
   request: ApiRequest,
 ): CommentApi {
   if (
-    !/^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/.test(repository) ||
+    !REPO_PATTERN.test(repository) ||
     repository.split("/").some((part) => part === "." || part === "..") ||
     !Number.isSafeInteger(number) ||
     number < 1
@@ -171,6 +173,7 @@ export function githubApiRequest(token: string): ApiRequest {
     return {
       status: response.status,
       body: Buffer.concat(chunks).toString("utf8"),
+      link: response.headers.get("link") ?? undefined,
     };
   };
 }
