@@ -9,8 +9,8 @@ process.stdin.once("data", data => {
   authorized = true;
   process.stdin.destroy();
   const program = process.argv[2];
-  if (!program) { process.exitCode = 1; return; }
-  const child = spawn(program, process.argv.slice(3), { stdio: "ignore", env: process.env });
+  if (program !== process.execPath) { process.exitCode = 1; return; }
+  const child = spawn(process.execPath, process.argv.slice(3), { stdio: "ignore", env: process.env, shell: false });
   child.once("error", () => { process.exitCode = 1; });
   child.once("close", (code, signal) => { process.exitCode = signal ? 1 : (code ?? 1); });
 });
