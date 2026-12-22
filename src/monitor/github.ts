@@ -24,7 +24,19 @@ export async function listOpenPullRequests(repository: string, read: GitHubRead)
       if (numbers.has(revision.number)) throw new Error("GitHub listing changed during pagination");
       numbers.add(revision.number); all.push(revision);
     }
-    if (data.length < 100) return all;
+    let hasNext = false;
+    if (response.link) {
+      for (const part of response.link.split(",")) {
+        const match = /^\s*<([^>]+)>;\s*rel="([^"]+)"\s*$/.exec(part);
+        if (!match) throw new Error("Invalid GitHub pagination link");
+        if (match[2] !== "next") continue;
+        if (hasNext) throw new Error("Ambiguous GitHub pagination link");
+        const url = new URL(match[1]!);
+        if (url.origin !== "https://api.github.com" || url.pathname !== `/repos/${repository}/pulls` || url.searchParams.get("page") !== String(page + 1)) throw new Error("Invalid GitHub pagination link");
+        hasNext = true;
+      }
+    }
+    if (!hasNext && data.length < 100) return all;
   }
   throw new Error("GitHub listing exceeds pagination limit");
 }

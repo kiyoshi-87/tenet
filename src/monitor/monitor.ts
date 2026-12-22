@@ -138,8 +138,18 @@ export function createMonitor(options: MonitorOptions) {
           if ((job as Job).status === "running" || (job as Job).status === "publishing") { job.status = result.status; job.reason = result.reason; }
         } catch (error) {
           if (error instanceof UncertainWorkError) {
-            state.reconciliationError = redactSecrets(error.message); recoveryNeeded = true; recoveryFailed = true;
-            event("reconciliation_failed", job.key, state.reconciliationError); save(); return;
+            const reason = redactSecrets(error.message);
+            try {
+              if (!options.reconcile) throw new Error("Process and container reconciliation required");
+              await options.reconcile({ ...job });
+              guard.assertOwned(); coordination?.assertOwned();
+              if ((job as Job).status !== "superseded") { job.status = "blocked"; job.reason = reason; }
+              delete state.activeKey; delete state.reconciliationError;
+              event("investigation_finished", job.key, reason); save(); return;
+            } catch (cleanup) {
+              state.reconciliationError = `${reason}; ${redactSecrets(cleanup instanceof Error ? cleanup.message : "Reconciliation failed")}`; recoveryNeeded = true; recoveryFailed = true;
+              event("reconciliation_failed", job.key, state.reconciliationError); save(); return;
+            }
           }
           if ((job as Job).status !== "superseded" && (job as Job).status !== "blocked") { if ((job as Job).status !== "publishing") job.status = "blocked"; job.reason = redactSecrets(error instanceof Error ? error.message : "Investigation failed"); }
         }

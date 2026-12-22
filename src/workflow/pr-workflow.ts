@@ -46,7 +46,7 @@ export interface PrWorkflowInput {
 }
 export interface PrWorkflowActions {
   collect(): Promise<PrEvidence>;
-  prepare(input: PrWorkflowInput, evidence: PrEvidence): Promise<PreparedCache>;
+  prepare(input: PrWorkflowInput, evidence: PrEvidence, investigationId?: string): Promise<PreparedCache>;
   analyze(
     evidence: PrEvidence,
     maxScenarios: number,
@@ -347,7 +347,7 @@ export async function runPrWorkflow(
     execute: () =>
       stage("prepare", async () => {
         const evidence = load<PrEvidence>("collect");
-        const cache = await actions.prepare(input, evidence);
+        const cache = await actions.prepare(input, evidence, investigationId);
         if (
           cache.status === "ready" &&
           (cache.baseSha !== evidence.baseSha ||

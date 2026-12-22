@@ -294,3 +294,170 @@ test("monitors sharing a data directory cannot investigate concurrently", async 
     first.close();
   } finally { rmSync(directory, { recursive: true, force: true }); }
 });
+
+test("safe cleanup after a bounded failure allows independent queued work", async () => {
+  const { UncertainWorkError } = await import("../src/monitor/monitor.js");
+  const directory = mkdtempSync(join(tmpdir(), "tenet-monitor-"));
+  try {
+    const started: number[] = [];
+    const monitor = createMonitor({ directory, repository: "owner/repo", list: async () => [{ number: 1, baseSha: a, headSha: b, draft: false }, { number: 2, baseSha: a, headSha: b, draft: false }],
+      reconcile: async () => {}, investigate: async job => { started.push(job.number); if (job.number === 1) throw new UncertainWorkError("timeout"); return { status: "completed" }; } });
+    await monitor.poll(); await monitor.work(); await monitor.work();
+    assert.deepEqual(started, [1, 2]);
+    assert.deepEqual(monitor.snapshot().jobs.map(j => j.status), ["blocked", "completed"]);
+    assert.match(monitor.snapshot().jobs[0]?.reason ?? "", /timeout/);
+    monitor.close();
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("dependency preparation receives the durable investigation identity for cleanup", async () => {
+  const { runPrWorkflow } = await import("../src/workflow/pr-workflow.js");
+  const { input, actions } = await import("./helpers/spec04-workflow-child.js");
+  const directory = mkdtempSync(join(tmpdir(), "tenet-monitor-"));
+  try {
+    let preparedId = "", workflowId = "";
+    const monitor = createMonitor({ directory, repository: "owner/repo", list: async () => [{ number: 5, baseSha: a, headSha: b, draft: false }],
+      investigate: async job => {
+        const jobDir = join(directory, "job");
+        const workflowActions = actions(jobDir);
+        const run = await runPrWorkflow(jobDir, { ...input, expectedRevision: { baseSha: job.baseSha, headSha: job.headSha } }, { ...workflowActions, prepare: async (_input, _evidence, id) => { preparedId = id ?? ""; return { status: "blocked", reason: "fixture" }; } });
+        workflowId = run.investigationId;
+        return { status: "blocked" };
+      } });
+    await monitor.poll(); await monitor.work();
+    assert.equal(preparedId, workflowId);
+    assert.match(preparedId, /^[0-9a-f-]{36}$/);
+    monitor.close();
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("a recorded orphan worker is stopped before queued work resumes", async () => {
+  const { spawnSync } = await import("node:child_process");
+  const { fileURLToPath } = await import("node:url");
+  const { reconcileInvestigationProcess } = await import("../src/monitor/subprocess.js");
+  const directory = mkdtempSync(join(tmpdir(), "tenet-monitor-"));
+  try {
+    const child = spawnSync(process.execPath, [fileURLToPath(new URL("./helpers/monitor-owned-child.js", import.meta.url)), directory]);
+    assert.equal(child.status, 79);
+    let ran = 0;
+    const monitor = createMonitor({ directory, repository: "owner/repo", list: async () => [{ number: 2, baseSha: a, headSha: b, draft: false }],
+      reconcile: async job => reconcileInvestigationProcess(join(directory, `${job.key}.worker.json`), job.key, join(directory, "missing-job")),
+      investigate: async () => { ran++; return { status: "completed" }; } });
+    await monitor.poll(); await monitor.work();
+    assert.equal(ran, 1);
+    assert.equal(monitor.snapshot().reconciliationError, undefined);
+    monitor.close();
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("reconciliation targets only the recorded investigation containers", async () => {
+  const { createHash } = await import("node:crypto");
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const { reconcileInvestigationProcess } = await import("../src/monitor/subprocess.js");
+  const { UncertainWorkError } = await import("../src/monitor/monitor.js");
+  const directory = mkdtempSync(join(tmpdir(), "tenet-monitor-"));
+  const seen: string[] = [];
+  try {
+    const monitor = createMonitor({ directory, repository: "owner/repo", list: async () => [{ number: 1, baseSha: a, headSha: b, draft: false }],
+      investigate: async job => {
+        const jobDir = join(directory, "job"); mkdirSync(jobDir);
+        const config = { repository: "owner/repo", number: 1, expectedRevision: { baseSha: a, headSha: b } };
+        writeFileSync(join(jobDir, "configuration.json"), JSON.stringify(config));
+        writeFileSync(join(jobDir, "identity.json"), JSON.stringify({ investigationId: "11111111-1111-4111-8111-111111111111", fingerprint: createHash("sha256").update(JSON.stringify(config)).digest("hex") }));
+        writeFileSync(join(directory, "worker.json"), JSON.stringify({ version: 1, key: job.key, pid: 12345, start: "1", boot: "00000000-0000-4000-8000-000000000000" }));
+        throw new UncertainWorkError("timeout");
+      },
+      reconcile: async job => reconcileInvestigationProcess(join(directory, "worker.json"), job.key, join(directory, "job"), async (_program, args) => { seen.push(args.join(" ")); return { code: 0, stdout: "", stderr: "", timedOut: false }; }),
+    });
+    await monitor.poll(); await monitor.work();
+    assert.equal(monitor.snapshot().jobs[0]?.status, "blocked");
+    assert.equal(seen.length, 2);
+    assert.ok(seen.every(line => line.includes("io.tenet.investigation=11111111-1111-4111-8111-111111111111")));
+    assert.ok(seen[0]!.includes("io.tenet.role=base") && seen[1]!.includes("io.tenet.role=candidate"));
+    monitor.close();
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("an overdue stage terminates its worker and records the stage limit", async () => {
+  const { runInvestigationProcess } = await import("../src/monitor/subprocess.js");
+  const { mkdirSync } = await import("node:fs");
+  const directory = mkdtempSync(join(tmpdir(), "tenet-monitor-"));
+  try {
+    const stageDirectory = join(directory, "job"); mkdirSync(stageDirectory);
+    const monitor = createMonitor({ directory, repository: "owner/repo", timeoutMs: 5000, list: async () => [{ number: 1, baseSha: a, headSha: b, draft: false }],
+      investigate: async (job, _resume, signal) => runInvestigationProcess(process.execPath, ["-e", `require('fs').writeFileSync(${JSON.stringify(join(stageDirectory, "analyze.started"))}, JSON.stringify({startedAt:new Date().toISOString()})); setInterval(()=>{},1000)`], process.env, signal, { recordPath: join(directory, "worker.json"), key: job.key, stageDirectory, stageTimeoutMs: 100 }),
+      reconcile: async () => {},
+    });
+    await monitor.poll(); await monitor.work();
+    assert.equal(monitor.snapshot().jobs[0]?.status, "blocked");
+    assert.match(monitor.snapshot().jobs[0]?.reason ?? "", /analyze.*timeout/i);
+    monitor.close();
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("reused worker identity blocks cleanup and leaves other jobs queued", async () => {
+  const { readFileSync, writeFileSync } = await import("node:fs");
+  const { reconcileInvestigationProcess } = await import("../src/monitor/subprocess.js");
+  const { UncertainWorkError } = await import("../src/monitor/monitor.js");
+  const directory = mkdtempSync(join(tmpdir(), "tenet-monitor-"));
+  try {
+    let started = 0;
+    const monitor = createMonitor({ directory, repository: "owner/repo", list: async () => [{ number: 1, baseSha: a, headSha: b, draft: false }, { number: 2, baseSha: a, headSha: b, draft: false }],
+      investigate: async job => { started++; writeFileSync(join(directory, "worker.json"), JSON.stringify({ version: 1, key: job.key, pid: process.pid, start: "1", boot: readFileSync("/proc/sys/kernel/random/boot_id", "utf8").trim() })); throw new UncertainWorkError("worker failed"); },
+      reconcile: async job => reconcileInvestigationProcess(join(directory, "worker.json"), job.key, join(directory, "missing")),
+    });
+    await monitor.poll(); await monitor.work(); await monitor.work();
+    assert.equal(started, 1);
+    assert.match(monitor.snapshot().reconciliationError ?? "", /ambiguous/);
+    monitor.close();
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("watcher reconciles a lost report response without a duplicate comment", async () => {
+  const { createHash } = await import("node:crypto");
+  const { mkdirSync, writeFileSync } = await import("node:fs");
+  const { publishPrWorkflow } = await import("../src/workflow/publish-pr.js");
+  const directory = mkdtempSync(join(tmpdir(), "tenet-monitor-"));
+  const jobDir = join(directory, "job");
+  let body = "", posts = 0, investigations = 0;
+  const api = { actor: async () => 7, current: async () => ({ state: "open", draft: false, baseSha: a, headSha: b }),
+    comments: async () => body ? [{ id: 9, authorId: 7, body }] : [],
+    create: async (value: string): Promise<{ id: number }> => { posts++; body = value; throw new Error("response lost"); },
+    update: async (id: number) => ({ id }) };
+  try {
+    const options = { directory, repository: "owner/repo", list: async () => [{ number: 1, baseSha: a, headSha: b, draft: false }],
+      investigate: async () => {
+        investigations++; mkdirSync(jobDir);
+        const config = { repository: "owner/repo", number: 1, image: `maven@sha256:${"c".repeat(64)}`, expectedRevision: { baseSha: a, headSha: b } };
+        const write = (name: string, value: unknown) => writeFileSync(join(jobDir, name), JSON.stringify(value));
+        write("configuration.json", config);
+        write("identity.json", { investigationId: "11111111-1111-4111-8111-111111111111", fingerprint: createHash("sha256").update(JSON.stringify(config)).digest("hex") });
+        write("collect.json", { repository: "owner/repo", number: 1, baseSha: a, headSha: b, issues: [], issueReferencesTruncated: false });
+        write("prepare.json", { status: "blocked", reason: "offline" });
+        return { status: "completed" as const };
+      },
+      publish: async () => { await publishPrWorkflow(jobDir, api, 7); },
+    };
+    let monitor = createMonitor(options);
+    await monitor.poll(); await monitor.work();
+    assert.equal(monitor.snapshot().jobs[0]?.status, "publishing");
+    monitor.close();
+    monitor = createMonitor(options);
+    await monitor.work();
+    assert.equal(monitor.snapshot().jobs[0]?.status, "completed");
+    assert.equal(posts, 1); assert.equal(investigations, 1);
+    monitor.close();
+  } finally { rmSync(directory, { recursive: true, force: true }); }
+});
+
+test("a short GitHub page with a next link does not truncate discovery", async () => {
+  const { listOpenPullRequests } = await import("../src/monitor/github.js");
+  let calls = 0;
+  const rows = await listOpenPullRequests("owner/repo", async () => {
+    calls++;
+    const number = calls;
+    return { status: 200, body: JSON.stringify([{ number, state: "open", draft: false, base: { sha: a }, head: { sha: b } }]),
+      ...(calls === 1 ? { link: '<https://api.github.com/repos/owner/repo/pulls?state=open&per_page=100&page=2>; rel="next"' } : {}) };
+  });
+  assert.deepEqual(rows.map(row => row.number), [1, 2]);
+});

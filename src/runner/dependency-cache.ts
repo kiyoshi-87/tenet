@@ -62,7 +62,7 @@ function copySeed(seed: string, cache: string): { files: number; bytes: number }
 }
 
 /** Seed a private cache without network access, then validate both revisions offline with tests skipped. */
-export async function prepareOfflineDependencyCache(input: PinnedRevisions & { image: string; timeoutMs: number }, seedDirectory: string, execute: MavenExecutor = runOfflineMaven) {
+export async function prepareOfflineDependencyCache(input: PinnedRevisions & { image: string; timeoutMs: number; investigationId?: string }, seedDirectory: string, execute: MavenExecutor = runOfflineMaven) {
   const seed = realpathSync(seedDirectory); const data = realpathSync(input.dataDirectory);
   if (overlaps(seed, data) || overlaps(data, seed)) throw new Error("Maven seed and data directory must be separate");
   const revisions = prepareRevisions(input);
@@ -70,7 +70,8 @@ export async function prepareOfflineDependencyCache(input: PinnedRevisions & { i
   const cache = join(directory, "repository");
   mkdirSync(cache, { mode: 0o755 });
   const seedSummary = copySeed(seed, cache);
-  const investigationId = randomUUID();
+  const investigationId = input.investigationId ?? randomUUID();
+  if (!/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(investigationId)) throw new Error("Invalid investigation identity");
   durableWrite(join(directory, "intent.json"), JSON.stringify({ baseSha: input.baseSha, headSha: input.headSha, image: input.image, investigationId, seedSummary }));
   const run = async (workspace: string, role: "base" | "candidate"): Promise<DependencyCheckDetail> => {
     try {
