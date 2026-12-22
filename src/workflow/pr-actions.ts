@@ -2,6 +2,7 @@ import { appendFileSync } from "node:fs";
 import type { ModelProvider } from "@future-agi/omega-core";
 import { fetchPrEvidence, type GitHubRead } from "../github/pr-evidence.js";
 import { analyzeScenarios } from "../scenarios/analyst.js";
+import { readGenerationContext } from "../scenarios/context.js";
 import { generateScenarioTests } from "../scenarios/generate.js";
 import type { TirionWorkerOptions } from "../sandbox/tirion-worker.js";
 import {
@@ -95,8 +96,15 @@ export function createPrWorkflowActions(
     },
     analyze: (evidence, maxScenarios) =>
       analyzeScenarios(evidence, model, maxScenarios, logUsage, maxModelCalls),
-    generate: (evidence, selection) =>
-      generateScenarioTests(evidence, selection, worker),
+    generate: (evidence, selection) => {
+      const context = readGenerationContext(
+        input.localRepository,
+        evidence.baseSha,
+        evidence.headSha,
+        evidence.diff,
+      );
+      return generateScenarioTests(evidence, selection, worker, undefined, context);
+    },
     execute: async (options, evidence, tests, investigationId, cache) => {
       if (cache.status !== "ready")
         throw new Error("Dependency preparation blocked");
