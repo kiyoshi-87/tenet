@@ -58,7 +58,10 @@ export function readInvestigationConfig(env: NodeJS.ProcessEnv, publish: boolean
   if (!Number.isSafeInteger(maxModelCalls) || maxModelCalls < 1 || maxModelCalls > 2) throw new Error("Invalid analyst call limit");
   const worker = { binary, accountFile, profile, model: workerModel, evidenceRoot: dataDirectory, timeoutMs: 120_000 };
   const configurationIdentity = createHash("sha256").update(JSON.stringify({ model, worker, maxModelCalls, analystMaxOutputTokens: ANALYST_MAX_OUTPUT_TOKENS, analystTimeoutMs: ANALYST_TIMEOUT_MS })).digest("hex");
-  const input: PrWorkflowInput = { repository, number, localRepository, dataDirectory, image, cache: seed, cacheType: "bind", dependencySeed: seed, timeoutMs: 120_000, maxScenarios, configurationIdentity };
+  const expectedBase = env.TENET_EXPECTED_BASE_SHA;
+  const expectedHead = env.TENET_EXPECTED_HEAD_SHA;
+  if ((expectedBase !== undefined || expectedHead !== undefined) && (!expectedBase || !expectedHead || !/^[a-f0-9]{40}$/.test(expectedBase) || !/^[a-f0-9]{40}$/.test(expectedHead))) throw new Error("Invalid expected revision");
+  const input: PrWorkflowInput = { repository, number, localRepository, dataDirectory, image, cache: seed, cacheType: "bind", dependencySeed: seed, timeoutMs: 120_000, maxScenarios, configurationIdentity, ...(expectedBase && expectedHead ? { expectedRevision: { baseSha: expectedBase, headSha: expectedHead } } : {}) };
   return { input, directory, model, worker, token, maxModelCalls };
 }
 
@@ -82,7 +85,7 @@ function readLatestStageError(directory: string, nodeId?: string): FailureRecord
 }
 
 class InvestigationSummaryError extends Error {
-  constructor(summary: string) {
+  constructor(summary: string, readonly blockedPreparation = false) {
     super(summary);
     this.name = "InvestigationSummaryError";
   }
@@ -204,7 +207,9 @@ async function main() {
         { mode: 0o600 },
       );
     }
-    throw new InvestigationSummaryError(buildInvestigationFailureSummary(run.result, config.directory, process.env));
+    const blockedPreparation = failedStep?.nodeId === "analyze" && existsSync(preparationPath) &&
+      JSON.parse(readFileSync(preparationPath, "utf8")).status === "blocked";
+    throw new InvestigationSummaryError(buildInvestigationFailureSummary(run.result, config.directory, process.env), blockedPreparation);
   }
   if (publish) {
     const api = githubCommentApi(config.input.repository, config.input.number, githubApiRequest(config.token!));
@@ -220,6 +225,6 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
       const record = serializeFailure(error, { extraSecrets: collectEnvSecrets(process.env) });
       console.error(formatFailureSummary(record));
     }
-    process.exitCode = 1;
+    process.exitCode = error instanceof InvestigationSummaryError && error.blockedPreparation ? 2 : 1;
   });
 }

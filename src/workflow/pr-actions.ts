@@ -52,7 +52,7 @@ export function createPrWorkflowActions(
     : undefined;
   return {
     collect: () => fetchPrEvidence(input.repository, input.number, read),
-    prepare: async (options, evidence) => {
+    prepare: async (options, evidence, investigationId) => {
       if (!options.dependencySeed)
         return {
           status: "blocked",
@@ -67,6 +67,7 @@ export function createPrWorkflowActions(
             headSha: evidence.headSha,
             image: options.image,
             timeoutMs: options.timeoutMs,
+            ...(investigationId ? { investigationId } : {}),
           },
           options.dependencySeed,
         );

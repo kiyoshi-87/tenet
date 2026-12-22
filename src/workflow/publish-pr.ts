@@ -3,13 +3,29 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { FrozenTest } from "../contracts/index.js";
 import { restoreFrozenTest } from "../sandbox/frozen-test.js";
-import type { PrWorkflowInput } from "./pr-workflow.js";
+import { assertEvidenceIdentity, verifyStageArtifact, type PrWorkflowInput } from "./pr-workflow.js";
+import { UUID_V4_PATTERN } from "../storage/fs.js";
 import type { PrEvidence } from "../github/pr-evidence.js";
 import type { ScenarioSelection } from "../scenarios/selection.js";
 import { upsertReport, type CommentApi, type PublicationLineage } from "../github/report.js";
 import { recomputeFindings, type GeneratedOutcome } from "../investigation/investigator.js";
 
 type Revision = { baseSha: string; headSha: string };
+export type BlockedWorkReason = "worker_failure" | "stage_timeout" | "investigation_timeout";
+
+function verifiedBlockedEvidence(directory: string, expected?: { repository: string; number: number; baseSha: string; headSha: string }) {
+  const identity = JSON.parse(readFileSync(join(directory, "identity.json"), "utf8")) as { investigationId: string; fingerprint: string };
+  const config = JSON.parse(readFileSync(join(directory, "configuration.json"), "utf8")) as PrWorkflowInput;
+  if (typeof identity.investigationId !== "string" || !UUID_V4_PATTERN.test(identity.investigationId) || createHash("sha256").update(JSON.stringify(config)).digest("hex") !== identity.fingerprint || !config.expectedRevision) throw new Error("Investigation identity mismatch");
+  const evidence = JSON.parse(verifyStageArtifact(directory, identity.investigationId, "collect")) as PrEvidence;
+  assertEvidenceIdentity(evidence, config);
+  if (expected && (evidence.repository.toLowerCase() !== expected.repository.toLowerCase() || evidence.number !== expected.number || evidence.baseSha !== expected.baseSha || evidence.headSha !== expected.headSha)) throw new Error("Blocked report revision mismatch");
+  return { identity, config, evidence };
+}
+
+export function canPublishBlockedPrWorkflow(directory: string, expected: { repository: string; number: number; baseSha: string; headSha: string }): boolean {
+  try { verifiedBlockedEvidence(directory, expected); return true; } catch { return false; }
+}
 type Result = {
   suites: {
     revisions: Revision;
@@ -61,9 +77,19 @@ export async function publishPrWorkflow(
   directory: string,
   api: CommentApi,
   authorId: number,
+  options?: { reconcileOnly?: boolean; blockedReason?: BlockedWorkReason; expectedJob?: { repository: string; number: number; baseSha: string; headSha: string } },
 ) {
   const read = <T>(name: string): T =>
     JSON.parse(readFileSync(join(directory, name), "utf8")) as T;
+  if (options?.blockedReason) {
+    if (!options.expectedJob) throw new Error("Blocked report job identity required");
+    const { identity, config, evidence } = verifiedBlockedEvidence(directory, options.expectedJob);
+    return upsertReport(join(directory, "publication"), {
+      repository: evidence.repository, number: evidence.number, baseSha: evidence.baseSha, headSha: evidence.headSha,
+      investigationId: identity.investigationId, issueNumbers: evidence.issues.map(issue => issue.number),
+      issueReferencesTruncated: evidence.issueReferencesTruncated, image: config.image, status: "blocked", reason: options.blockedReason,
+    }, api, authorId, latestAttemptLineage(directory, identity.investigationId), options);
+  }
   const identity = read<{ investigationId: string; fingerprint: string }>(
     "identity.json",
   );
@@ -74,11 +100,7 @@ export async function publishPrWorkflow(
   if (identity.fingerprint !== fingerprint)
     throw new Error("Investigation configuration mismatch");
   const evidence = read<PrEvidence>("collect.json");
-  if (
-    config.repository !== evidence.repository ||
-    config.number !== evidence.number
-  )
-    throw new Error("Investigation PR mismatch");
+  assertEvidenceIdentity(evidence, config);
   const lineage = latestAttemptLineage(directory, identity.investigationId);
   const preparationPath = join(directory, "prepare.json");
   if (existsSync(preparationPath)) {
@@ -116,7 +138,7 @@ export async function publishPrWorkflow(
         },
         api,
         authorId,
-        lineage,
+        lineage, options,
       );
     }
     if (preparation.status !== "ready")
@@ -206,6 +228,6 @@ export async function publishPrWorkflow(
     },
     api,
     authorId,
-    lineage,
+    lineage, options,
   );
 }
