@@ -3,7 +3,7 @@ import { createHash } from "node:crypto";
 import { join } from "node:path";
 import type { FrozenTest } from "../contracts/index.js";
 import { restoreFrozenTest } from "../sandbox/frozen-test.js";
-import type { PrWorkflowInput } from "./pr-workflow.js";
+import { assertEvidenceIdentity, type PrWorkflowInput } from "./pr-workflow.js";
 import type { PrEvidence } from "../github/pr-evidence.js";
 import type { ScenarioSelection } from "../scenarios/selection.js";
 import { upsertReport, type CommentApi, type PublicationLineage } from "../github/report.js";
@@ -74,11 +74,7 @@ export async function publishPrWorkflow(
   if (identity.fingerprint !== fingerprint)
     throw new Error("Investigation configuration mismatch");
   const evidence = read<PrEvidence>("collect.json");
-  if (
-    config.repository !== evidence.repository ||
-    config.number !== evidence.number
-  )
-    throw new Error("Investigation PR mismatch");
+  assertEvidenceIdentity(evidence, config);
   const lineage = latestAttemptLineage(directory, identity.investigationId);
   const preparationPath = join(directory, "prepare.json");
   if (existsSync(preparationPath)) {

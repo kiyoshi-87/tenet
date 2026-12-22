@@ -42,6 +42,7 @@ export interface PrWorkflowInput {
   maxScenarios: number;
   configurationIdentity?: string;
   dependencySeed?: string;
+  expectedRevision?: { baseSha: string; headSha: string };
 }
 export interface PrWorkflowActions {
   collect(): Promise<PrEvidence>;
@@ -98,10 +99,11 @@ const MAX_STAGE_ARTIFACT_BYTES = 16 * 1024 * 1024;
 const digest = (content: string) => createHash("sha256").update(content).digest("hex");
 
 export function assertEvidenceIdentity(
-  evidence: Pick<PrEvidence, "repository" | "number">,
-  input: Pick<PrWorkflowInput, "repository" | "number">,
+  evidence: Pick<PrEvidence, "repository" | "number" | "baseSha" | "headSha">,
+  input: Pick<PrWorkflowInput, "repository" | "number" | "expectedRevision">,
 ): void {
-  if (evidence.repository !== input.repository || evidence.number !== input.number)
+  if (evidence.repository !== input.repository || evidence.number !== input.number ||
+      (input.expectedRevision && (evidence.baseSha !== input.expectedRevision.baseSha || evidence.headSha !== input.expectedRevision.headSha)))
     throw new Error("PR evidence identity mismatch");
 }
 
@@ -262,6 +264,9 @@ export async function runPrWorkflow(
       }
       if (completed || existsSync(artifactPath) || existsSync(receiptPath)) verifyArtifact(name);
     }
+  }
+  if (saved && existsSync(join(directory, "collect.json"))) {
+    assertEvidenceIdentity(JSON.parse(verifyArtifact("collect")) as PrEvidence, input);
   }
   const attemptId = randomUUID();
   const attemptPath = join(directory, `attempt-${attemptId}.json`);
