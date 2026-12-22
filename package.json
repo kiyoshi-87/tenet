@@ -14,7 +14,8 @@
     "smoke:live": "npm run build && node dist/scripts/smoke.js --live",
     "fixture:cache": "npm run build && node dist/tests/prepare-fixture-cache.js",
     "fixture:live": "npm run build && node dist/tests/live-fixture.js --generate-tirion",
-    "monitor:pr": "npm run build && node dist/scripts/monitor-pr.js"
+    "monitor:pr": "npm run build && node dist/scripts/monitor-pr.js",
+    "report:shift": "npm run build && node dist/scripts/report-shift.js"
   },
   "dependencies": { "@future-agi/omega-core": "1.5.0" },
   "devDependencies": { "@types/node": "24.19.5", "typescript": "7.1.2" }
