@@ -16,7 +16,8 @@ import {
 import { githubRead } from "../src/github/pr-evidence.js";
 import { githubApiRequest, githubCommentApi } from "../src/github/comment-api.js";
 import { createPrWorkflowActions } from "../src/workflow/pr-actions.js";
-import { runPrWorkflow, type PrWorkflowInput } from "../src/workflow/pr-workflow.js";
+import type { PrWorkflowInput } from "../src/workflow/pr-workflow.js";
+import { runStablePrWorkflow } from "../src/workflow/stable-pr-workflow.js";
 import { publishPrWorkflow } from "../src/workflow/publish-pr.js";
 
 const ANALYST_MAX_OUTPUT_TOKENS = 8192;
@@ -158,7 +159,7 @@ async function main() {
   mkdirSync(config.input.dataDirectory, { recursive: true, mode: 0o700 });
   const model = createAnalystProvider(config.model, required(process.env, "OPENROUTER_API_KEY"));
   const actions = createPrWorkflowActions(config.input, githubRead(config.token), model, config.worker, join(config.directory, "model-usage.jsonl"), config.maxModelCalls);
-  const run = await runPrWorkflow(config.directory, config.input, actions, { resume: args.includes("--resume") });
+  const run = await runStablePrWorkflow(config.directory, config.input, actions, { resume: args.includes("--resume") });
   if (run.result.status !== "succeeded") {
     const preparationPath = join(config.directory, "prepare.json");
     if (publish && existsSync(preparationPath)) {

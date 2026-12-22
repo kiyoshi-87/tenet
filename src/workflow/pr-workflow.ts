@@ -27,7 +27,7 @@ import type { ScenarioSelection } from "../scenarios/selection.js";
 import type { CommandExecutor, FrozenTest } from "../contracts/index.js";
 import { reconcileMavenContainer } from "../runner/maven-runner.js";
 import { restoreFrozenTest } from "../sandbox/frozen-test.js";
-import { durableWrite } from "../storage/fs.js";
+import { durableWrite, syncDirectory } from "../storage/fs.js";
 import { redactSecrets, redactValue, serializeFailure, type FailureRecord } from "../diagnostics/failure.js";
 
 export interface PrWorkflowInput {
@@ -83,7 +83,55 @@ type Saved = {
   investigationId: string;
   fingerprint: string;
   checkpoint: AgentWorkflowCheckpoint;
+  omegaRunId?: string;
 };
+
+export const PR_WORKFLOW_STAGES = ["collect", "prepare", "analyze", "generate", "execute", "investigate"] as const;
+export type PrWorkflowStage = (typeof PR_WORKFLOW_STAGES)[number];
+export type StageReceipt = {
+  investigationId: string;
+  attemptId: string;
+  stage: PrWorkflowStage;
+  sha256: string;
+};
+const MAX_STAGE_ARTIFACT_BYTES = 16 * 1024 * 1024;
+const digest = (content: string) => createHash("sha256").update(content).digest("hex");
+
+export function assertEvidenceIdentity(
+  evidence: Pick<PrEvidence, "repository" | "number">,
+  input: Pick<PrWorkflowInput, "repository" | "number">,
+): void {
+  if (evidence.repository !== input.repository || evidence.number !== input.number)
+    throw new Error("PR evidence identity mismatch");
+}
+
+/** Verify a stage's artifact, receipt, and started marker match the given investigation. */
+export function verifyStageArtifact(
+  directory: string,
+  investigationId: string,
+  name: PrWorkflowStage,
+): string {
+  const artifact = join(directory, `${name}.json`);
+  const receiptPath = join(directory, `${name}.receipt.json`);
+  const markerPath = join(directory, `${name}.started`);
+  if (!existsSync(artifact) || !existsSync(receiptPath) || !existsSync(markerPath))
+    throw new Error(`${name} artifact is incomplete; manual reconciliation required (for verified legacy artifacts see adoptLegacyArtifacts)`);
+  let receipt: StageReceipt;
+  let marker: { investigationId?: unknown; attemptId?: unknown };
+  try {
+    receipt = JSON.parse(readFileSync(receiptPath, "utf8")) as StageReceipt;
+    marker = JSON.parse(readFileSync(markerPath, "utf8")) as typeof marker;
+  } catch {
+    throw new Error(`${name} artifact metadata is invalid; manual reconciliation required`);
+  }
+  const json = readFileSync(artifact, "utf8");
+  if (Buffer.byteLength(json) > MAX_STAGE_ARTIFACT_BYTES ||
+      receipt.investigationId !== investigationId || marker.investigationId !== investigationId ||
+      receipt.stage !== name || typeof receipt.attemptId !== "string" ||
+      receipt.attemptId !== marker.attemptId || receipt.sha256 !== digest(json))
+    throw new Error(`${name} artifact integrity mismatch; manual reconciliation required`);
+  return json;
+}
 
 /** Remove only containers belonging to an interrupted execution; do not restart it automatically. */
 export async function reconcilePrExecution(
@@ -126,8 +174,21 @@ export async function runPrWorkflow(
   options: {
     resume?: boolean;
     stopAfter?: "collect" | "analyze" | "generate";
+    /**
+     * One-time legacy migration, only after an operator independently verifies
+     * every legacy artifact against trusted evidence and audits the checkpoint,
+     * identity, input, and any external side effects. Legacy bytes have no
+     * recorded hashes, so their integrity cannot be established by this code.
+     * Keep a backup and stop all other workers before using this option. It
+     * anchors the verified current bytes for future resumes; it cannot prove
+     * that those bytes are original. Uncheckpointed or in-flight work is not
+     * adopted and still requires reconciliation. Use only with resume: true.
+     */
+    adoptLegacyArtifacts?: boolean;
   } = {},
 ) {
+  if (options.adoptLegacyArtifacts && !options.resume)
+    throw new Error("Legacy artifact adoption requires resume");
   mkdirSync(directory, { recursive: true, mode: 0o700 });
   const checkpointPath = join(directory, "checkpoint.json");
   const fingerprint = createHash("sha256")
@@ -162,20 +223,58 @@ export async function runPrWorkflow(
     } finally {
       closeSync(fd);
     }
-    const dirFd = openSync(directory, "r");
-    try {
-      fsyncSync(dirFd);
-    } finally {
-      closeSync(dirFd);
-    }
+    syncDirectory(directory);
     durableWrite(join(directory, "configuration.json"), JSON.stringify(input));
   }
-  const load = <T>(stage: string): T =>
-    JSON.parse(readFileSync(join(directory, `${stage}.json`), "utf8")) as T;
-  const stage = async (name: string, run: () => Promise<unknown>) => {
+  // A receipt is written only after the artifact has reached durable storage. A
+  // crash between those writes is deliberately ambiguous and requires review.
+  const verifyArtifact = (name: PrWorkflowStage): string =>
+    verifyStageArtifact(directory, investigationId, name);
+  if (saved) {
+    for (const name of PR_WORKFLOW_STAGES) {
+      const artifactPath = join(directory, `${name}.json`);
+      const receiptPath = join(directory, `${name}.receipt.json`);
+      const markerPath = join(directory, `${name}.started`);
+      const completed = saved.checkpoint.completedNodeIds.includes(name);
+      if (options.adoptLegacyArtifacts && completed && existsSync(artifactPath) &&
+          !existsSync(receiptPath) && existsSync(markerPath)) {
+        let marker: { investigationId?: unknown; attemptId?: unknown; legacyAdoption?: unknown };
+        let json: string;
+        try {
+          marker = JSON.parse(readFileSync(markerPath, "utf8")) as typeof marker;
+          json = readFileSync(artifactPath, "utf8");
+          if (Buffer.byteLength(json) > MAX_STAGE_ARTIFACT_BYTES) throw new Error("oversized");
+          JSON.parse(json);
+        } catch {
+          throw new Error(`${name} legacy artifact is invalid; manual reconciliation required`);
+        }
+        // Never adopt a missing receipt from a new-format attempt. A marker
+        // bearing legacyAdoption is a restart of an interrupted migration.
+        if (!marker || marker.investigationId !== investigationId ||
+            (marker.attemptId !== undefined && marker.legacyAdoption !== true) ||
+            (marker.legacyAdoption === true && typeof marker.attemptId !== "string"))
+          throw new Error(`${name} legacy artifact metadata is invalid; manual reconciliation required`);
+        const adoptionId = typeof marker.attemptId === "string" ? marker.attemptId : randomUUID();
+        durableWrite(markerPath, JSON.stringify({ ...marker, attemptId: adoptionId, legacyAdoption: true }));
+        durableWrite(receiptPath, JSON.stringify({
+          investigationId, attemptId: adoptionId, stage: name, sha256: digest(json), legacyAdoption: true,
+        }));
+      }
+      if (completed || existsSync(artifactPath) || existsSync(receiptPath)) verifyArtifact(name);
+    }
+  }
+  const attemptId = randomUUID();
+  const attemptPath = join(directory, `attempt-${attemptId}.json`);
+  const startedAt = new Date().toISOString();
+  durableWrite(attemptPath, JSON.stringify({ investigationId, attemptId, startedAt, resumed: !!saved }));
+  const load = <T>(stageName: PrWorkflowStage): T => JSON.parse(verifyArtifact(stageName)) as T;
+  const stage = async (name: PrWorkflowStage, run: () => Promise<unknown>) => {
     const artifact = join(directory, `${name}.json`);
     const marker = join(directory, `${name}.started`);
-    if (existsSync(artifact)) return { artifact: name };
+    if (existsSync(artifact)) {
+      verifyArtifact(name);
+      return { artifact: name };
+    }
     let fd: number;
     try {
       fd = openSync(marker, "wx", 0o600);
@@ -191,6 +290,7 @@ export async function runPrWorkflow(
         fd,
         JSON.stringify({
           investigationId,
+          attemptId,
           startedAt: new Date().toISOString(),
         }),
       );
@@ -198,12 +298,7 @@ export async function runPrWorkflow(
     } finally {
       closeSync(fd);
     }
-    const dirFd = openSync(directory, "r");
-    try {
-      fsyncSync(dirFd);
-    } finally {
-      closeSync(dirFd);
-    }
+    syncDirectory(directory);
     let value: unknown;
     try {
       value = await run();
@@ -221,9 +316,12 @@ export async function runPrWorkflow(
       throw error;
     }
     const json = JSON.stringify(value);
-    if (json === undefined || Buffer.byteLength(json) > 16 * 1024 * 1024)
+    if (json === undefined || Buffer.byteLength(json) > MAX_STAGE_ARTIFACT_BYTES)
       throw new Error(`${name} returned invalid or oversized output`);
     durableWrite(artifact, json);
+    durableWrite(join(directory, `${name}.receipt.json`), JSON.stringify({
+      investigationId, attemptId, stage: name, sha256: digest(json),
+    } satisfies StageReceipt));
     return { artifact: name };
   };
   const collect = tool({
@@ -233,11 +331,7 @@ export async function runPrWorkflow(
     execute: () =>
       stage("collect", async () => {
         const evidence = await actions.collect();
-        if (
-          evidence.repository !== input.repository ||
-          evidence.number !== input.number
-        )
-          throw new Error("PR evidence identity mismatch");
+        assertEvidenceIdentity(evidence, input);
         return evidence;
       }),
   });
@@ -358,6 +452,7 @@ export async function runPrWorkflow(
     ],
   }).workflow;
   const drain = new AbortController();
+  let recordedOmegaRunId: string | undefined;
   const runner = new AgentWorkflowRunner({
     runtime: new OmegaRuntime({
       tools: new ToolRegistry()
@@ -370,9 +465,14 @@ export async function runPrWorkflow(
     }),
     agents: [],
     onEvent(event) {
+      if (event.workflowRunId && !recordedOmegaRunId) {
+        recordedOmegaRunId = event.workflowRunId;
+        durableWrite(attemptPath, JSON.stringify({ investigationId, attemptId, startedAt, resumed: !!saved, omegaRunId: recordedOmegaRunId }));
+      }
       const entry: Record<string, unknown> = {
         timestamp: new Date().toISOString(),
         investigationId,
+        attemptId,
         omegaRunId: event.workflowRunId,
         kind: event.kind,
         nodeId: event.nodeId,
@@ -400,6 +500,7 @@ export async function runPrWorkflow(
           JSON.stringify({
             investigationId,
             fingerprint,
+            omegaRunId: event.workflowRunId,
             checkpoint: event.checkpoint,
           } satisfies Saved),
         );
