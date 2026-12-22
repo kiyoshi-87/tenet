@@ -130,12 +130,18 @@ export function isTenetProposalBranch(ref: string): boolean {
   return isValidGitBranchName(bare);
 }
 
+const TRAILER_KEY_PATTERN = /^Tenet-[A-Za-z0-9-]+$/;
+
 function parseTrailers(message: string): Map<string, string> {
   const trailers = new Map<string, string>();
   for (const line of message.split(/\r?\n/)) {
-    const match = /^(Tenet-[A-Za-z0-9-]+):\s*(.+)$/.exec(line);
-    if (match && match[1] && match[2]) {
-      trailers.set(match[1], match[2].trim());
+    const colon = line.indexOf(":");
+    if (colon === -1) continue;
+    const key = line.slice(0, colon);
+    if (!TRAILER_KEY_PATTERN.test(key)) continue;
+    const value = line.slice(colon + 1).trim();
+    if (value.length > 0) {
+      trailers.set(key, value);
     }
   }
   return trailers;
