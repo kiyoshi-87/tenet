@@ -140,6 +140,13 @@ function dot(tone: "green" | "yellow" | "red" | "white", label: string): string 
   return `${glyph} ${label}`;
 }
 
+function boldBadgeLabel(badge: string): string {
+  const space = badge.indexOf(" ");
+  if (space < 0) return badge;
+  const label = badge.slice(space + 1).trimStart();
+  return label ? `${badge.slice(0, space)} **${label}**` : badge;
+}
+
 function shiftStatusBadge(status: ShiftStatus): string {
   switch (status) {
     case "completed":
@@ -886,7 +893,7 @@ function renderFindingSection(job: ShiftJobSummary): string[] {
   if (primary) {
     const conf = formatConfidence(primary.confidence);
     const meta = [
-      classificationBadge(primary.classification).replace(/^(\S+)\s+(.+)$/, "$1 **$2**"),
+      boldBadgeLabel(classificationBadge(primary.classification)),
       ...(conf ? [conf] : []),
       `${codeSpan(shortSha(job.baseSha))} → ${codeSpan(shortSha(job.headSha))}`,
     ].join(" · ");
@@ -959,7 +966,7 @@ function renderFindingSection(job: ShiftJobSummary): string[] {
             formatConfidence(r.reviewerConfidence) ? ` (${formatConfidence(r.reviewerConfidence)})` : ""
           }`
         : "";
-      lines.push(`${repairStatusBadge(r.status).replace(/^(\S+)\s+(.+)$/, "$1 **$2**")} · ${attemptText}${reviewerText}`);
+      lines.push(`${boldBadgeLabel(repairStatusBadge(r.status))} · ${attemptText}${reviewerText}`);
       if (r.reason) lines.push("", renderProse(r.reason));
     }
     const actionLinks: string[] = [];

@@ -7,6 +7,7 @@ const MAX_FILE_BYTES = 8 * 1024;
 const MAX_TOTAL_BYTES = 48 * 1024;
 const MAX_CALLER_SCAN_FILES = 80;
 const GIT_MAX_BUFFER = 4 * 1024 * 1024;
+const GIT_BIN = "/usr/bin/git";
 
 export interface GenerationSourceFile {
   path: string;
@@ -27,7 +28,7 @@ interface TreeEntry {
 
 function listTree(repository: string, sha: string, prefix: string): TreeEntry[] {
   const output = execFileSync(
-    "git",
+    GIT_BIN,
     ["-C", repository, "ls-tree", "-r", "-z", sha, "--", prefix],
     { encoding: "utf8", maxBuffer: GIT_MAX_BUFFER, stdio: ["ignore", "pipe", "pipe"] },
   );
@@ -49,7 +50,7 @@ function listTree(repository: string, sha: string, prefix: string): TreeEntry[] 
 function readBlob(repository: string, sha: string, path: string): string | undefined {
   try {
     const buffer = execFileSync(
-      "git",
+      GIT_BIN,
       ["-C", repository, "show", `${sha}:${path}`],
       { maxBuffer: MAX_FILE_BYTES + 1, stdio: ["ignore", "pipe", "pipe"] },
     );
