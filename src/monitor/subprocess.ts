@@ -1,14 +1,17 @@
 import { spawn } from "node:child_process";
-import { createHash } from "node:crypto";
 import { existsSync, readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { durableWrite, UUID_V4_PATTERN } from "../storage/fs.js";
 import { reconcileMavenContainer } from "../runner/maven-runner.js";
 import type { CommandExecutor } from "../contracts/index.js";
-import { stablePrKey } from "../workflow/stable-pr-workflow.js";
+import {
+  PR_WORKFLOW_STAGES,
+  loadVerifiedStageArtifact,
+  readInvestigationId,
+  verifyInvestigationKey,
+} from "../workflow/investigation-record.js";
 import { UncertainWorkError } from "./monitor.js";
-import { verifyStageArtifact } from "../workflow/pr-workflow.js";
 
 type Record = { version: 1; key: string; pid: number; start: string; boot: string };
 export function prepareInvestigationProcess(recordPath: string, key: string): void {
@@ -40,7 +43,6 @@ export async function reconcileInvestigationProcess(recordPath: string, key: str
   try { record = JSON.parse(readFileSync(recordPath, "utf8")) as typeof record; }
   catch { throw new Error("Worker identity missing or invalid; manual reconciliation required"); }
   if (record.version === 2 && record.key === key && record.phase === "prestart") return;
-  if (record.version !== 1) throw new Error("Invalid worker identity");
   if (record.version !== 1 || record.key !== key || !Number.isSafeInteger(record.pid) || record.pid < 2 || !/^\d+$/.test(record.start) || !/^[a-f0-9-]{36}$/.test(record.boot)) throw new Error("Invalid worker identity");
   if (record.boot === bootId()) {
     const leader = proc(record.pid);
@@ -59,18 +61,16 @@ export async function reconcileInvestigationProcess(recordPath: string, key: str
     if (readdirSync(jobDirectory).length) throw new Error("Investigation identity missing; manual reconciliation required");
     return;
   }
-  const identity = JSON.parse(readFileSync(identityPath, "utf8")) as { investigationId?: unknown; fingerprint?: unknown };
-  if (typeof identity.investigationId !== "string" || !UUID_V4_PATTERN.test(identity.investigationId)) throw new Error("Invalid investigation identity");
   const configPath = join(jobDirectory, "configuration.json");
   if (!existsSync(configPath)) {
+    const investigationId = readInvestigationId(jobDirectory);
+    if (!UUID_V4_PATTERN.test(investigationId)) throw new Error("Invalid investigation identity");
     if (readdirSync(jobDirectory).every(name => name === "identity.json")) return;
     throw new Error("Investigation configuration missing; manual reconciliation required");
   }
-  const configText = readFileSync(configPath, "utf8");
-  const config = JSON.parse(configText) as { repository: string; number: number; expectedRevision?: { baseSha: string; headSha: string } };
-  if (createHash("sha256").update(JSON.stringify(config)).digest("hex") !== identity.fingerprint || !config.expectedRevision || stablePrKey({ repository: config.repository, number: config.number, ...config.expectedRevision }) !== key) throw new Error("Investigation configuration mismatch");
-  await reconcileMavenContainer({ investigationId: identity.investigationId, role: "base" }, execute);
-  await reconcileMavenContainer({ investigationId: identity.investigationId, role: "candidate" }, execute);
+  const { identity: verifiedIdentity } = verifyInvestigationKey(jobDirectory, key);
+  await reconcileMavenContainer({ investigationId: verifiedIdentity.investigationId, role: "base" }, execute);
+  await reconcileMavenContainer({ investigationId: verifiedIdentity.investigationId, role: "candidate" }, execute);
 }
 
 export async function runInvestigationProcess(program: string, args: string[], env: NodeJS.ProcessEnv, signal: AbortSignal, identity?: { recordPath: string; key: string; stageDirectory?: string; stageTimeoutMs?: number }): Promise<{ status: "completed" | "blocked"; reason?: string; publishable?: boolean }> {
@@ -91,7 +91,7 @@ export async function runInvestigationProcess(program: string, args: string[], e
     const dir = identity.stageDirectory, limit = identity.stageTimeoutMs;
     stageTimer = setInterval(() => {
       try {
-        for (const stage of ["collect", "prepare", "analyze", "generate", "execute", "investigate"]) {
+        for (const stage of PR_WORKFLOW_STAGES) {
           const marker = join(dir, `${stage}.started`);
           if (!existsSync(marker) || existsSync(join(dir, `${stage}.receipt.json`))) continue;
           const now = Date.now();
@@ -132,10 +132,8 @@ export async function runInvestigationProcess(program: string, args: string[], e
     if (result.code === 2 && !result.signal && identity?.stageDirectory) {
       try {
         const dir = identity.stageDirectory;
-        const config = JSON.parse(readFileSync(join(dir, "configuration.json"), "utf8"));
-        const record = JSON.parse(readFileSync(join(dir, "identity.json"), "utf8"));
-        if (!UUID_V4_PATTERN.test(record.investigationId) || createHash("sha256").update(JSON.stringify(config)).digest("hex") !== record.fingerprint || !config.expectedRevision || stablePrKey({ repository: config.repository, number: config.number, ...config.expectedRevision }) !== identity.key) throw new Error();
-        const preparation = JSON.parse(verifyStageArtifact(dir, record.investigationId, "prepare"));
+        const { identity: record } = verifyInvestigationKey(dir, identity.key);
+        const preparation = loadVerifiedStageArtifact<{ status?: unknown; reason?: unknown }>(dir, record.investigationId, "prepare");
         if (preparation.status !== "blocked" || typeof preparation.reason !== "string") throw new Error();
         return { status: "blocked", reason: preparation.reason, publishable: true };
       } catch { throw new UncertainWorkError("Blocked preparation evidence invalid; reconciliation required"); }

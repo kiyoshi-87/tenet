@@ -3,7 +3,7 @@ import { join, resolve } from "node:path";
 import { durableWrite } from "../storage/fs.js";
 import { acquireDirectoryGuard } from "../workflow/directory-guard.js";
 import { redactSecrets } from "../diagnostics/failure.js";
-import { stablePrKey } from "../workflow/stable-pr-workflow.js";
+import { stablePrKey } from "../workflow/investigation-record.js";
 import type { BlockedWorkReason } from "../workflow/publish-pr.js";
 
 export class UncertainWorkError extends Error {

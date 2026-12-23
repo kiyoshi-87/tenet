@@ -84,6 +84,7 @@ export function createPrWorkflowActions(
           return {
             status: "blocked",
             reason: `Dependency validation: base=${error.base}, candidate=${error.candidate}`,
+            dependencyStatus: { base: error.base, candidate: error.candidate },
             directory: error.directory,
           };
         const failure = serializeFailure(error);

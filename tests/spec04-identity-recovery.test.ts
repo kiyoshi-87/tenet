@@ -1,12 +1,13 @@
 import { strict as assert } from 'node:assert';
 import { fork, type ChildProcess } from 'node:child_process';
-import { createHash } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
-import { runStablePrWorkflow, stablePrKey } from '../src/workflow/stable-pr-workflow.js';
+import { runStablePrWorkflow } from '../src/workflow/stable-pr-workflow.js';
+import { stablePrKey } from '../src/workflow/investigation-record.js';
 import { actions, config, evidence } from './helpers/spec04-identity-child.js';
 
 function waitForPrepare(child: ChildProcess): Promise<string> {
@@ -49,9 +50,10 @@ async function uncheckpointedCollect(root: string) {
   assert.ok(beforeCollect);
   const checkpoint = JSON.parse(beforeCollect.toString()) as { checkpoint: { completedNodeIds: string[] } };
   assert.ok(!checkpoint.checkpoint.completedNodeIds.includes('collect'));
-  const attemptId = 'collect-attempt-fixture';
+  const attemptId = randomUUID();
   const artifact = readFileSync(join(directory, 'collect.json'));
   const receipt = { investigationId: first.investigationId, attemptId, stage: 'collect', sha256: createHash('sha256').update(artifact).digest('hex') };
+  writeFileSync(join(directory, `attempt-${attemptId}.json`), JSON.stringify({ investigationId: first.investigationId, attemptId, startedAt: new Date().toISOString(), resumed: false }));
   writeFileSync(join(directory, 'collect.started'), JSON.stringify({ investigationId: first.investigationId, attemptId }));
   writeFileSync(join(directory, 'collect.receipt.json'), JSON.stringify(receipt));
   writeFileSync(join(directory, 'checkpoint.json'), beforeCollect);
