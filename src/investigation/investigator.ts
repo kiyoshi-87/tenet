@@ -5,6 +5,7 @@ import type { PrEvidence } from "../github/pr-evidence.js";
 import type { ScenarioSelection } from "../scenarios/selection.js";
 import { redactSecrets } from "../diagnostics/failure.js";
 import { extractResponsesMessageText, measureOutputShape } from "../scenarios/analyst.js";
+import { validateGeneratedSelectionAlignment } from "../workflow/investigation-record.js";
 
 export interface GeneratedMapping { scenarioId: string; test: FrozenTest }
 export interface ExecutionPair { base: MavenOutcome; candidate: MavenOutcome; failureSignature?: string; failureSummary?: string }
@@ -76,15 +77,7 @@ function classify(o: GeneratedOutcome, f: ModelFinding, evidence: PrEvidence): F
 
 function validateInputs(selection: ScenarioSelection, generated: Array<GeneratedMapping>, outcomes: Array<GeneratedOutcome>): void {
   if (!Array.isArray(generated) || !Array.isArray(outcomes) || !Array.isArray(selection.selected) || generated.length > 20 || generated.length !== outcomes.length) throw new Error("Invalid investigator inputs");
-  const selected = new Set(selection.selected.map(x => x.scenario.id));
-  const paths = new Set<string>();
-  const scenarioIds = new Set<string>();
-  if (selected.size !== selection.selected.length || generated.length !== selected.size) throw new Error("Invalid investigator selection");
-  for (const item of generated) {
-    if (!item || !selected.has(item.scenarioId) || scenarioIds.has(item.scenarioId) || !item.test || !isNonEmptyText(item.test.path, 4096) || paths.has(item.test.path)) throw new Error("Invalid generated mapping");
-    paths.add(item.test.path);
-    scenarioIds.add(item.scenarioId);
-  }
+  const paths = validateGeneratedSelectionAlignment(selection, generated, "Invalid investigator selection");
   const seen = new Set<string>();
   for (const o of outcomes) {
     if (!o || !paths.has(o.path) || seen.has(o.path)) throw new Error("Invalid outcome mapping");

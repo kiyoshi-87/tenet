@@ -2,7 +2,7 @@ import type { GitHubRead } from "../github/pr-evidence.js";
 import { hasTenetProvenance, isTenetProposalBranch } from "../github/proposal-api.js";
 import { REPO_PATTERN } from "../storage/fs.js";
 import type { Revision } from "./monitor.js";
-import { stablePrKey } from "../workflow/stable-pr-workflow.js";
+import { stablePrKey } from "../workflow/investigation-record.js";
 
 export interface PullRequestTriggerMetadata {
   headRef?: string;

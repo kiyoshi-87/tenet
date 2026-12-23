@@ -5,7 +5,8 @@ import { join } from 'node:path';
 import { test } from 'node:test';
 import type { PrEvidence } from '../src/github/pr-evidence.js';
 import type { PrWorkflowActions, PrWorkflowInput } from '../src/workflow/pr-workflow.js';
-import { runStablePrWorkflow, stablePrKey } from '../src/workflow/stable-pr-workflow.js';
+import { runStablePrWorkflow } from '../src/workflow/stable-pr-workflow.js';
+import { stablePrKey } from '../src/workflow/investigation-record.js';
 
 const evidence: PrEvidence = { repository: 'Owner/Repo', number: 5, baseSha: 'a'.repeat(40), headSha: 'b'.repeat(40), title: '', body: '', diff: '', issues: [], unavailableIssues: [], issueReferencesTruncated: false, checks: {}, commitStatus: {}, fetchedAt: '' };
 const config = (dataDirectory: string): PrWorkflowInput => ({ repository: evidence.repository, number: 5, localRepository: '/repo', dataDirectory, image: 'image', cache: 'cache', timeoutMs: 1000, maxScenarios: 1 });

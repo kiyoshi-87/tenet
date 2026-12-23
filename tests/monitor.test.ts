@@ -8,12 +8,12 @@ import { createMonitor } from "../src/monitor/monitor.js";
 const a = "a".repeat(40), b = "b".repeat(40);
 
 test("a safely reconciled failed worker publishes a verified blocked status", async () => {
-  const { createHash } = await import("node:crypto");
+  const { createHash, randomUUID } = await import("node:crypto");
   const { mkdirSync, writeFileSync, readFileSync } = await import("node:fs");
   const { runInvestigationProcess } = await import("../src/monitor/subprocess.js");
   const { canPublishBlockedPrWorkflow, publishPrWorkflow } = await import("../src/workflow/publish-pr.js");
   const directory = mkdtempSync(join(tmpdir(), "tenet-monitor-")), jobDir = join(directory, "job");
-  const id = "11111111-1111-4111-8111-111111111111", attemptId = "attempt";
+  const id = "11111111-1111-4111-8111-111111111111", attemptId = randomUUID();
   const config = { repository: "owner/repo", number: 1, image: `maven@sha256:${"c".repeat(64)}`, expectedRevision: { baseSha: a, headSha: b } };
   const evidence = { repository: "owner/repo", number: 1, baseSha: a, headSha: b, issues: [], issueReferencesTruncated: false };
   const json = JSON.stringify(evidence);
@@ -24,6 +24,7 @@ test("a safely reconciled failed worker publishes a verified blocked status", as
     mkdirSync(jobDir);
     const write = (name: string, value: unknown) => writeFileSync(join(jobDir, name), JSON.stringify(value));
     write("configuration.json", config); write("identity.json", { investigationId: id, fingerprint: createHash("sha256").update(JSON.stringify(config)).digest("hex") });
+    write(`attempt-${attemptId}.json`, { investigationId: id, attemptId, startedAt: new Date().toISOString(), resumed: false });
     writeFileSync(join(jobDir, "collect.json"), json); write("collect.started", { investigationId: id, attemptId });
     write("collect.receipt.json", { investigationId: id, attemptId, stage: "collect", sha256: createHash("sha256").update(json).digest("hex") });
     const revision = { repository: "owner/repo", number: 1, baseSha: a, headSha: b };
@@ -192,16 +193,17 @@ test("a running revision that returns after supersession is investigated again",
 test("a worker with a durable blocked preparation publishes a blocked outcome", async () => {
   const { runInvestigationProcess } = await import("../src/monitor/subprocess.js");
   const { mkdirSync, writeFileSync } = await import("node:fs");
-  const { createHash } = await import("node:crypto");
+  const { createHash, randomUUID } = await import("node:crypto");
   const directory = mkdtempSync(join(tmpdir(), "tenet-monitor-"));
   try {
     const jobDir = join(directory, "job"); mkdirSync(jobDir);
-    const id = "11111111-1111-4111-8111-111111111111", attemptId = "attempt";
+    const id = "11111111-1111-4111-8111-111111111111", attemptId = randomUUID();
     const config = { repository: "owner/repo", number: 1, expectedRevision: { baseSha: a, headSha: b } };
     const artifact = JSON.stringify({ status: "blocked", reason: "missing dependencies" });
     const write = (name: string, value: unknown) => writeFileSync(join(jobDir, name), JSON.stringify(value));
     write("configuration.json", config);
     write("identity.json", { investigationId: id, fingerprint: createHash("sha256").update(JSON.stringify(config)).digest("hex") });
+    write(`attempt-${attemptId}.json`, { investigationId: id, attemptId, startedAt: new Date().toISOString(), resumed: false });
     write("prepare.started", { investigationId: id, attemptId });
     writeFileSync(join(jobDir, "prepare.json"), artifact);
     write("prepare.receipt.json", { investigationId: id, attemptId, stage: "prepare", sha256: createHash("sha256").update(artifact).digest("hex") });
@@ -641,7 +643,7 @@ test("reused worker identity blocks cleanup and leaves other jobs queued", async
 });
 
 test("watcher reconciles a lost report response without a duplicate comment", async () => {
-  const { createHash } = await import("node:crypto");
+  const { createHash, randomUUID } = await import("node:crypto");
   const { mkdirSync, writeFileSync } = await import("node:fs");
   const { publishPrWorkflow } = await import("../src/workflow/publish-pr.js");
   const directory = mkdtempSync(join(tmpdir(), "tenet-monitor-"));
@@ -656,11 +658,20 @@ test("watcher reconciles a lost report response without a duplicate comment", as
       investigate: async () => {
         investigations++; mkdirSync(jobDir);
         const config = { repository: "owner/repo", number: 1, image: `maven@sha256:${"c".repeat(64)}`, expectedRevision: { baseSha: a, headSha: b } };
+        const investigationId = "11111111-1111-4111-8111-111111111111";
+        const attemptId = randomUUID();
         const write = (name: string, value: unknown) => writeFileSync(join(jobDir, name), JSON.stringify(value));
+        const writeStage = (stage: string, value: unknown) => {
+          const json = JSON.stringify(value);
+          writeFileSync(join(jobDir, `${stage}.json`), json);
+          write(`${stage}.started`, { investigationId, attemptId, startedAt: new Date().toISOString() });
+          write(`${stage}.receipt.json`, { investigationId, attemptId, stage, sha256: createHash("sha256").update(json).digest("hex") });
+        };
         write("configuration.json", config);
-        write("identity.json", { investigationId: "11111111-1111-4111-8111-111111111111", fingerprint: createHash("sha256").update(JSON.stringify(config)).digest("hex") });
-        write("collect.json", { repository: "owner/repo", number: 1, baseSha: a, headSha: b, issues: [], issueReferencesTruncated: false });
-        write("prepare.json", { status: "blocked", reason: "offline" });
+        write("identity.json", { investigationId, fingerprint: createHash("sha256").update(JSON.stringify(config)).digest("hex") });
+        write(`attempt-${attemptId}.json`, { investigationId, attemptId, startedAt: new Date().toISOString(), resumed: false });
+        writeStage("collect", { repository: "owner/repo", number: 1, baseSha: a, headSha: b, issues: [], issueReferencesTruncated: false });
+        writeStage("prepare", { status: "blocked", reason: "offline" });
         return { status: "completed" as const };
       },
       publish: async () => { await publishPrWorkflow(jobDir, api, 7); },
