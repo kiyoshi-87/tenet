@@ -2,6 +2,7 @@ import { resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { collectEnvSecrets, formatFailureSummary, serializeFailure } from "../src/diagnostics/failure.js";
 import { createNullMap, isRecord, isSafeJobKey } from "../src/report/fs-safe.js";
+import { validateTimeZone } from "../src/report/format.js";
 import { writeShiftReport, type ShiftReportOptions } from "../src/report/shift-report.js";
 
 function parseDirectoryMap(raw: string | undefined, envName: string): Record<string, string> | undefined {
@@ -34,6 +35,7 @@ export function readShiftReportConfig(env: NodeJS.ProcessEnv = process.env): Shi
     throw new Error("TENET_DATA_DIRECTORY is required");
   }
   const reportDir = env.TENET_REPORT_DIRECTORY?.trim();
+  const timeZone = validateTimeZone(env.TENET_REPORT_TIMEZONE);
   const requiredChecks = env.TENET_REQUIRED_CHECKS
     ?.split(",")
     .map((item) => item.trim())
@@ -45,6 +47,7 @@ export function readShiftReportConfig(env: NodeJS.ProcessEnv = process.env): Shi
   return {
     dataDirectory: resolve(dataDir),
     ...(reportDir ? { reportDirectory: resolve(reportDir) } : {}),
+    timeZone,
     ...(repairDirectories ? { repairDirectories } : {}),
     ...(proposalDirectories ? { proposalDirectories } : {}),
     ...(requiredChecks && requiredChecks.length > 0 ? { requiredChecks } : {}),
@@ -57,7 +60,7 @@ export function main(env: NodeJS.ProcessEnv = process.env): void {
   const options = readShiftReportConfig(env);
   const result = writeShiftReport(options);
   console.log(
-    `Shift report written: ${result.summaryPath}, ${result.markdownPath} (events=${result.summary.events.total}, jobs=${result.summary.jobs.length}, idleOnly=${result.summary.idleOnly}, interrupted=${result.summary.interrupted})`,
+    `Shift report written: ${result.summaryPath}, ${result.markdownPath} (status=${result.summary.overview.status}, events=${result.summary.events.total}, jobs=${result.summary.overview.investigationsTotal}, completed=${result.summary.overview.completed}, blocked=${result.summary.overview.blocked}, idleOnly=${result.summary.idleOnly}, interrupted=${result.summary.interrupted})`,
   );
 }
 

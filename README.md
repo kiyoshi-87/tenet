@@ -46,3 +46,13 @@ The organization and project keys are configured in `sonar-project.properties`; 
 On Linux, each worker is authorized only after its process identity is recorded. After interruption or a deadline, the monitor attempts to stop the matching process group and remove only containers labeled with that investigation's ID. It resumes queued work after verified cleanup, and holds the queue if ownership or container state cannot be established. Interrupted stages still follow the existing fail-closed recovery rules and may require operator review; polling continues while work is blocked. Older or incomplete worker records may also need manual reconciliation.
 
 Set `TENET_MONITOR_PUBLISH=1` and provide `TENET_GITHUB_TOKEN` to enable revision-checked comment reporting; it is off by default. Publication uses the existing durable intent and remote reconciliation logic. GitHub's comment API has no atomic base/head precondition: a revision can change after the final freshness read and before the write. A changed or uncertain publication may therefore need human reconciliation. No repairs are published by this runner. Costs remain unknown unless reliable provider pricing is available.
+
+### Morning shift report
+
+`npm run report:shift` reads a retained `TENET_DATA_DIRECTORY` offline and writes a structured `shift-summary.json` (canonical UTC timestamps) and a human-readable `morning-report.md` under `TENET_REPORT_DIRECTORY` (defaults to `TENET_DATA_DIRECTORY/monitor/reports`).
+
+Optional environment variables:
+
+- `TENET_REPORT_TIMEZONE`: IANA timezone used only for Markdown display formatting (defaults to `Asia/Kolkata`, rendered as `IST`; examples: `UTC`, `America/New_York`, `Europe/London`). Invalid timezone names fail fast with a validation error. Structured JSON, event logs, and duration calculations always remain in UTC.
+- `TENET_REPAIR_DIRECTORIES` / `TENET_PROPOSAL_DIRECTORIES`: optional JSON objects mapping job keys to external repair or proposal directories.
+- `TENET_REQUIRED_CHECKS` / `TENET_REQUIRED_QUALITY_GATE`: optional comma-separated required remote checks and quality gate name for evaluating `collect.json` check payloads.

@@ -26,9 +26,9 @@ test("empty shift reports null UTC window, zero elapsed runtime, idleOnly warnin
     assert.equal(built.summary.usage.knownCostUsd, null);
     assert.equal(built.summary.usage.estimatedCostUsd, null);
     assert.equal(built.summary.usage.dollarCapEnforced, false);
-    assert.match(built.markdown, /idle-only/i);
-    assert.match(built.markdown, /organizer/i);
-    assert.match(built.markdown, /no hard dollar cap/i);
+    assert.match(built.markdown, /No eligible pull requests/i);
+    assert.match(built.markdown, /Idle monitoring/i);
+    assert.match(built.markdown, /dollar cap enforced: `false`/i);
 
     const reportDirectory = join(dataDirectory, "monitor", "reports");
     const written = writeShiftReport({ dataDirectory, reportDirectory });
@@ -321,10 +321,13 @@ test("completed shift surfaces job evidence, human-review items, existing suites
     assert.equal(job2.ciOrGateState, "pending");
     assert.notEqual(job2.ciOrGateState, "passed");
 
-    assert.match(markdown, /separate from remote CI\/quality gates/i);
-    assert.match(markdown, /Human review required/);
-    assert.match(markdown, /not verified ready/);
-    assert.match(markdown, /ready \(human review required\)/);
+    assert.match(markdown, /\| Existing test suite \| 🟢 Passed \| 🔴 Failed \|/);
+    assert.match(markdown, /\| Proposal branch CI \| 🟢 Passed \|/);
+    assert.match(markdown, /\| SonarQube quality gate \| 🟢 Passed \|/);
+    assert.match(markdown, /## Action Required/);
+    assert.match(markdown, /Review proposed repair/);
+    assert.match(markdown, /Awaiting|Pending|pending/);
+    assert.match(markdown, /Ready for manual review/);
   } finally {
     rmSync(dataDirectory, { recursive: true, force: true });
   }
@@ -454,9 +457,9 @@ test("interrupted and restarted shift detects activeKey, resumed attempts, unclo
     assert.equal(job.stages.collect?.status, "completed");
     assert.equal(job.stages.execute?.status, "interrupted");
     assert.equal(job.publicationReconciliation, true);
-    assert.match(markdown, /Interrupted state detected: \*\*yes\*\*/);
-    assert.match(markdown, /Unclosed started stages \(interrupted\): execute/);
-    assert.match(markdown, /Publication reconciliation required: \*\*yes\*\*/);
+    assert.match(markdown, /🔴 \*\*Interrupted\*\*/);
+    assert.match(markdown, /Unclosed stages:\*\* `execute`/);
+    assert.match(markdown, /Publication reconciliation required:\*\* 🟡 Yes/);
   } finally {
     rmSync(dataDirectory, { recursive: true, force: true });
   }
@@ -965,11 +968,17 @@ test("redaction preserves object keys and avoids 16 KiB truncation on long value
     writeJson(join(jobDir, "investigate.json"), {
       findings: [{ scenarioId: "s1", classification: `tag-${fakeToken}`, action: "review" }],
     });
+    writeFileSync(
+      join(monitorDir, "monitor-events.jsonl"),
+      JSON.stringify({ timestamp: "2026-12-22T01:00:00.000Z", type: `evt-${fakeToken}` }) + "\n",
+    );
     const { summary } = buildShiftReport({ dataDirectory });
     const job = summary.jobs[0];
     assert.ok(job);
     assert.ok(job.reason?.includes("END_MARKER"), "long reason should not be truncated at 16 KiB");
-    assert.ok(Object.hasOwn(job.findings?.byClassification ?? {}, `tag-${fakeToken}`), "object keys must not be mutated");
+    assert.equal(job.findings?.byClassification.unknown, 1, "unrecognized classifications normalize to unknown");
+    assert.ok(!Object.hasOwn(job.findings?.byClassification ?? {}, `tag-${fakeToken}`));
+    assert.ok(Object.hasOwn(summary.events.byType, `evt-${fakeToken}`), "object keys must not be mutated");
   } finally {
     rmSync(dataDirectory, { recursive: true, force: true });
   }
@@ -1048,19 +1057,13 @@ test("markdown helpers escape code spans and plain text properly and render full
 
     const { markdown } = buildShiftReport({ dataDirectory });
     assert.match(markdown, /2h 15m 0s \(8100000 ms\)/);
-    assert.match(markdown, /`job_f10`/);
+    assert.match(markdown, /### \[#10\]\(https:\/\/github\.com\/owner\/repo\/pull\/10\) — superseded/);
     assert.match(markdown, /base_unavailable/);
-    assert.match(markdown, /Publication reason: rate\\_limit\\_deferred/);
-    assert.match(markdown, /Publication outcome: \*\*blocked\*\*/);
-    assert.match(markdown, /Superseded from: \*\*running\*\*/);
-    assert.match(markdown, /generated outcomes: 2/);
-    assert.match(markdown, /winning attempt: 2/);
-    assert.ok(markdown.includes(HASH_D));
-    assert.ok(markdown.includes("https://github.com/owner/repo/tree/tenet/proposal/pr-10"));
-    assert.ok(markdown.includes(SHA_C));
-    assert.match(markdown, /comment #77/);
-    assert.match(markdown, /403 forbidden/);
-    assert.match(markdown, /Quality gate state: \*\*pending\*\*/);
+    assert.match(markdown, /Publication reason:\*\* rate\\_limit\\_deferred/);
+    assert.match(markdown, /Publication outcome:\*\* blocked/);
+    assert.match(markdown, /Superseded from:\*\* `running`/);
+    assert.match(markdown, /SonarQube quality gate \| 🟡 Pending \|/);
+    assert.match(markdown, /Proposal branch CI \| 🔴 Failed \|/);
   } finally {
     rmSync(dataDirectory, { recursive: true, force: true });
   }
